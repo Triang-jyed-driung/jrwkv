@@ -1,0 +1,65 @@
+# Python environments, caches and package builds
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+.mypy_cache/
+.tox/
+.nox/
+.eggs/
+build/
+dist/
+*.egg
+*.whl
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# Native/CUDA build and profiling outputs (including both native projects)
+*.o
+*.obj
+*.so
+*.a
+*.dll
+*.dylib
+*.pyd
+*.cubin
+*.fatbin
+*.ptx
+*.sass
+*.ncu-rep
+*.nsys-rep
+CMakeFiles/
+CMakeCache.txt
+.ninja_deps
+.ninja_log
+.torch_extensions/
+
+# Model weights and runtime state
+*.safetensors
+*.pth
+*.pt
+*.ckpt
+*.gguf
+.jrwkv/
+*.log
+
+# Local credentials and editor files
+.env
+.env.*
+!.env.example
+!.env.sample
+.DS_Store
+*.swp
+*.swo
+
+# Local work progress and handoff notes
+CONTEXT.md
+PROGRESS.md
+WORK_LOG.md
+HANDOFF.md
+PERFORMANCE_MEMO.md

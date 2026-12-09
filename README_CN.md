@@ -1,0 +1,94 @@
+# jrwkv
+
+[English](README.md)
+
+jrwkv 是单 NVIDIA GPU 的 RWKV-7 推理服务，提供 Python API，以及文本续写和聊天 HTTP 接口，
+源于 [irwkv](https://github.com/rwkv-org/irwkv/)。
+
+支持直接加载官方密集 `.pth` 权重、连续批处理、流式输出、前缀缓存和请求取消。
+内置 RWKV 词表、聊天模板和生成配置，用户只需准备权重文件。
+
+## 安装
+
+运行环境：
+
+- Python 3.11 或更新版本。
+- CUDA 版 PyTorch 2.5 或更新版本，所选版本需支持当前 Python。
+- 计算能力 8.0 或以上、显存足够的 NVIDIA GPU。
+- 与 PyTorch 构建版本匹配的 CUDA Toolkit、C++ 编译器和 Ninja。
+
+先安装适合当前环境的 CUDA 版 PyTorch，确认 `nvcc --version` 可用，
+且 `torch.cuda.is_available()` 返回 `True`。然后在仓库根目录执行：
+
+```sh
+python -m pip install 'setuptools>=77' wheel ninja
+python -m pip install --no-build-isolation ./rwkv_native/production
+python -m pip install --no-build-isolation ./rapid-sampling
+python -m pip install '.[serve]'
+```
+
+仅通过 Python 做文本生成时，最后一步可用 `python -m pip install .`；
+需要 Python 聊天接口时使用 `python -m pip install '.[chat]'`。
+
+原生扩展会在安装或首次使用时编译，因此首次启动耗时较长。不需要 Rust 工具链。
+
+## 准备模型
+
+下载官方密集 RWKV-7 `.pth` 权重，放到 `models/rwkv7/model.pth`，
+或将下方示例替换为自己的文件路径。jrwkv 不会自动下载权重。
+
+文本续写和聊天都只需要权重文件。内置模板和生成配置来自 RWKV7-G1m。
+如需自定义，可将配置文件放在权重旁，或用 `--tokenizer` 指定配置目录。
+详细说明见[模型与聊天配置](docs/models.md)。
+
+## 启动服务
+
+```sh
+jrwkv serve models/rwkv7/model.pth --served-model-name rwkv7 --max-num-seqs 4
+```
+
+服务默认监听 `http://127.0.0.1:8000`。发送文本续写请求：
+
+```sh
+curl http://127.0.0.1:8000/v1/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"rwkv7","prompt":"从前有一座山，","max_tokens":64}'
+```
+
+聊天可直接调用 `/v1/chat/completions`：
+
+```sh
+curl http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"rwkv7","messages":[{"role":"user","content":"你好！"}],"max_tokens":128}'
+```
+
+在请求中加入 `"stream": true` 即可接收 SSE 流式输出。
+前缀缓存默认在 `/tmp/.jrwkv` 保留 8 份磁盘状态快照，按 LRU 淘汰；用 `--prefix-cache-slots` 调整数量（0 关闭），用 `--prefix-cache-dir` 指定目录。
+默认使用原生一致性路径（`--consistency strict`）；使用 `--consistency none` 可选择纯推理加速路径，允许不同批次或分块形状产生数值差异。
+认证、容量设置和接口支持范围见[服务指南](docs/serving.md)。
+
+## Python 调用
+
+```python
+from jrwkv import LLM, SamplingParams
+
+with LLM("models/rwkv7/model.pth", max_num_seqs=4) as model:
+    results = model.generate(
+        ["从前有一座山，", "春天的早晨，"],
+        SamplingParams(max_tokens=64, temperature=0.8),
+    )
+    for result in results:
+        print(result.text)
+```
+
+聊天、异步流式输出和权重替换见 [Python API](docs/python.md)。
+
+## 支持范围
+
+运行时使用 BF16 权重和 FP32 循环状态。不支持量化权重或独立 LoRA/NoRA 适配器；
+使用适配器训练结果时，应先合并并导出密集权重。单个实例使用一张 GPU；
+多 GPU 部署可启动多个独立实例，由外部服务分发请求。
+
+HTTP 接口支持文本 Completions 和 Chat Completions，设置 `"n": 4` 可在单次请求中获取四个回答，也支持流式输出。
+暂不支持多模态输入、Responses API、logprobs 和约束解码。

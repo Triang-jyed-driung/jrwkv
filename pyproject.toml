@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jrwkv"
+version = "0.1.0.dev0"
+description = "Minimal continuous-batching RWKV inference and serving"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+dependencies = [
+    "torch>=2.5",
+    "rwkv-native==0.1.0",
+    "rapid-sampling-cuda==0.1.0",
+]
+
+[project.optional-dependencies]
+serve = ["aiohttp>=3.13.3", "jinja2>=3.1.6"]
+chat = ["jinja2>=3.1.6"]
+dev = ["pytest>=8", "ruff>=0.14"]
+
+[project.scripts]
+jrwkv = "jrwkv.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["jrwkv*"]
+
+[tool.setuptools.package-data]
+"jrwkv.tokenizers" = ["*.hpp", "defaults/*"]
+
+[tool.ruff]
+line-length = 88
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["B905"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib"
+markers = ["gpu: requires CUDA, local native operators"]

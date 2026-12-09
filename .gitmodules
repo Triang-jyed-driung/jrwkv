@@ -1,0 +1,6 @@
+[submodule "rwkv_native"]
+	path = rwkv_native
+	url = git@github.com:Triang-jyed-driung/rwkv-native.git
+[submodule "rapid-sampling"]
+	path = rapid-sampling
+	url = git@github.com:Triang-jyed-driung/Rapid-Sampling.git

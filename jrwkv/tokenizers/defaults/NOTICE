@@ -1,0 +1,17 @@
+RWKV7-G1m native Safetensors release packaging.
+Canonical model checkpoints: BlinkDL/rwkv7-g1, dated 20261130 (Apache-2.0).
+Original RWKV model authors: Bo Peng and the RWKV contributors.
+Native conversion/runtime: rwkv-rs/transformers-rwkv,
+commit 9e0ba1040b89d7fa517a8b63ea2c384a62c3163b (Apache-2.0).
+Runtime code copyright: The Hugging Face team and contributors.
+LICENSE text source: official BlinkDL/RWKV-LM,
+commit 2eebb381a6160837ac45896c60d6963ef3cda929.
+Local additions: validation, release metadata and bounded native smoke runner.
+No reference inference engine is included. No model-quality claims are made.
+RWKV logo is reproduced for project identification; trademark rights remain
+with their respective owners. The model's software license does not grant
+trademark rights.
+
+jrwkv modification: chat_template.jinja uses <think></think without the final
+angle bracket for generation, and complete empty thinking tags in assistant
+history, preserving assistant whitespace for consistent multi-turn prefixes.
