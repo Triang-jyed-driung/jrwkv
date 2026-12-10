@@ -85,5 +85,8 @@ def cache_state():
 
     storage = torch.arange(16, dtype=torch.float32).reshape(4, 4)
     return SimpleNamespace(
-        storage=storage, tensors=lambda: (storage[:, :2], storage[:, 2:])
+        storage=storage,
+        tensors=lambda: (storage[:, :2], storage[:, 2:]),
+        pack_slot=lambda slot: storage[slot].clone(),
+        restore_slot=lambda slot, packed: storage[slot].copy_(packed),
     )

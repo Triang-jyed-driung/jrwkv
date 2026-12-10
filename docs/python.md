@@ -40,7 +40,11 @@ with LLM("models/rwkv7/model.pth", max_num_seqs=4) as model:
     print(result.text)
 ```
 
-`chat()` accepts `sampling_params`, `tools` and `fake_cot_mode`.
+`chat()` accepts `sampling_params`, `tools`, `fake_cot_mode` and `thinking_mode`.
+Use `thinking_mode="think"`, `"auto"` or `"fake"` (the default) to select the
+assistant generation prefix. Assistant history accepts `reasoning` as a string
+or null; an empty string preserves an empty thinking section, while null or an
+omitted field adds no thinking tags.
 Without explicit parameters it selects the corresponding model generation profile.
 Pass the complete conversation history for each turn. The Python result contains
 generated text; structured reasoning and tool-call parsing is provided by the HTTP API.

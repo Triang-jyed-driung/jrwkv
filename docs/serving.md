@@ -19,7 +19,8 @@ Run `jrwkv serve --help` for all options.
 |---|---|---|
 | `--host` | `127.0.0.1` | Listening address |
 | `--port` | `8000` | HTTP port |
-| `--device` | `cuda:0` | GPU for this instance |
+| `--device` | `cuda:0` | GPU, or two pipeline devices such as `cuda:0,cuda:1` |
+| `--pipeline-microbatch-size` | Whole active batch | Optional decode microbatch size for two GPUs |
 | `--consistency` | `strict` | Native consistency path; `none` permits inference acceleration |
 | `--served-model-name` | `rwkv7` | Model name accepted by the API |
 | `--max-num-seqs` | `64` | Concurrent active sequences |
@@ -75,11 +76,65 @@ last logits and sampling penalties; RNG storage is limited to the maximum concur
 Snapshots are named by their 40-character text SHA-1, under a subdirectory keyed
 by checkpoint path, size, modification time and consistency mode. They survive
 server restarts until LRU eviction or deletion; `/tmp` may be cleared by the OS.
+Startup skips unreadable or structurally invalid snapshots, logs a warning and
+attempts to remove them. Restore also checks metadata, payload length and model
+layout before copying state. An invalid snapshot becomes a cache miss: the request
+keeps its original token sequence and runs normal prefill. Snapshot validation does
+not checksum the FP32 payload, so it does not detect arbitrary same-size data changes.
 Each file has a versioned header, JSON metadata and a 64-byte-aligned contiguous
 FP32 payload. Each active slot also stores all internal states, logits and
 penalties contiguously, allowing a single CPU/GPU transfer per save or restore.
 RNG is temporary execution state, not part of cache snapshots. Unused graph rows
 may advance their RNG normally; their sampling results are discarded.
+
+## Two-GPU layer pipeline
+
+To serve a checkpoint that exceeds one GPU's memory:
+
+```sh
+jrwkv serve models/rwkv7/model.pth --device cuda:0,cuda:1 \
+  --max-num-seqs 4 --max-model-len 65536
+```
+
+The native backend places the first half of the layers on the first GPU and the
+remaining layers and output head on the second. Each GPU retains its own recurrent
+states; only hidden activations and the first layer's value cross the boundary.
+Prefill uses bounded temporal microbatches and separate stage workers. Decode uses
+per-stage CUDA graphs; `--enforce-eager` disables them for diagnostics. Graphs are
+captured on first use, so warm up the batch sizes before measuring latency.
+Decode keeps the active batch intact by default to reuse weights across rows.
+Use `--pipeline-microbatch-size 1` or `2` to overlap smaller decode microbatches;
+this is not necessarily faster for B=1,2,4 because each microbatch reads the weights
+again. Prefill still overlaps temporal chunks and batch rows independently.
+
+The default consistency mode remains `strict`. One sequence's next token depends
+on its previous output, so B=1 cannot overlap successive decode tokens across the
+two stages. More sequences allow microbatch overlap, but small-batch performance
+also depends on weight bandwidth and inter-GPU transfers.
+
+State snapshots remain compact, with one allocation and bulk transfer per GPU.
+Pipeline caches use a separate namespace from single-GPU snapshots. Specifying
+one device retains the existing single-GPU execution and cache format.
+
+For RWKV7-G1m 13.3B (2026-11-30), two RTX 4090s measured the following decode
+throughput with BF16 weights, FP32 state and whole-batch stage graphs:
+
+| Total batch | `strict` tokens/s | `none` tokens/s |
+|---|---:|---:|
+| 1 | 31.1 | 38.9 |
+| 2 | 53.3 | 62.3 |
+| 4 | 99.9 | 125.3 |
+
+These are aggregate rates from the median of 32 warmed decode steps, including
+sampling and CPU token delivery but excluding HTTP transport and prefill, using
+PyTorch 2.15 / CUDA 13.4. At B=4, splitting into two-row microbatches instead gave
+71.3 (`strict`) and 83.2 (`none`) tokens/s. Results depend on hardware and workload.
+Reproduce the microbatch comparison without starting a server:
+
+```sh
+python tools/benchmark_pipeline.py models/rwkv7/model.pth \
+  --device cuda:0,cuda:1 --consistency strict --output pipeline-benchmark.json
+```
 
 ## Endpoints
 
@@ -140,10 +195,10 @@ Temperature zero selects greedy decoding. Explicit non-null values override the
 model's generation profile. RWKV's decaying penalties differ from OpenAI frequency counts.
 
 Omitted or null stopping controls inherit the profile; `stop: []` and
-`stop_token_ids: []` clear the respective defaults. In JSON sampling settings,
-`<|endoftext|>` represents token 0, including within a stop string. This conversion
-does not apply to `prompt` or message text. `ignore_eos: true` does not disable
-explicit stopping conditions.
+`stop_token_ids: []` clear the respective defaults. In `stop_token_ids`, the string
+`"<|endoftext|>"` represents token 0. In `stop`, prompts, messages and rendered
+templates, it remains literal text. `ignore_eos: true` does not disable explicit
+stopping conditions.
 
 If omitted, the output limit is 16 tokens for Completions and 128 for Chat.
 Chat also accepts `max_completion_tokens`, which takes precedence over `max_tokens`.
@@ -153,6 +208,36 @@ Chat can return `reasoning` and function `tool_calls` when supported by the mode
 and template. Tool choice supports `auto` and `none`; jrwkv returns calls for the
 client to execute. Bundled profiles cover tool use and
 `chat_template_kwargs.fake_cot_mode`; custom profiles can override them.
+
+Set `chat_template_kwargs.thinking_mode` to choose the generation prefix:
+
+| Mode | Colon format | `✿` format |
+|---|---|---|
+| `think` | `Assistant: <think` | `Bot✿<think` |
+| `auto` | `Assistant:` | `Bot✿` |
+| `fake` (default) | `Assistant: <think></think` | `Bot✿<think></think` |
+
+The model completes the prefix. Reasoning is returned in
+`choices[i].message.reasoning`, or `choices[i].delta.reasoning` for streaming.
+Content remains in `content`. After content starts, later thinking tags are literal
+text. Empty reasoning is returned as `""`; a response that never enters reasoning
+omits the field. The Gradio UI currently displays only `content`.
+
+Pass returned `reasoning` along with assistant history. A string wraps the reasoning
+in `<think>…</think>`, `""` inserts `<think></think>`, and null or omission inserts
+no thinking tags. For example:
+
+```json
+{
+  "model": "rwkv7",
+  "messages": [
+    {"role": "user", "content": "Q1"},
+    {"role": "assistant", "reasoning": "Previous reasoning", "content": "A1"},
+    {"role": "user", "content": "Q2"}
+  ],
+  "chat_template_kwargs": {"thinking_mode": "auto"}
+}
+```
 
 Unknown fields and unimplemented controls, including `best_of`, `echo`,
 `logprobs` and `min_p`, are ignored with server-side warnings. Invalid values for
@@ -175,20 +260,22 @@ Request bodies are limited to 1 MiB. Full request capacity returns HTTP 429.
 Slow consumers can be cancelled; clients should read streaming responses promptly.
 
 Prefix caching is shared within an instance. Use separate instances when callers
-need isolated caches. Each instance uses one GPU; select another GPU and port when
-starting additional instances.
+need isolated caches. Select available devices and a different port when starting
+additional instances.
 
 ## Gradio chat UI
 
-Run the API server first, then start Gradio separately:
+Install the optional UI, run the API server, then start the chat UI in another terminal:
 
 ```sh
-pip install gradio openai
-python examples/gradio_chat.py
+python -m pip install '.[serve,ui]'
+jrwkv-chat
 ```
 
-Open `http://127.0.0.1:7860`. The UI uses Gradio's built-in OpenAI-compatible
-chat interface with streaming and browser-saved history. File uploads are disabled.
+Open `http://127.0.0.1:7860`. The UI uses Gradio's chat interface with streaming and
+browser-saved history, connected to `http://127.0.0.1:8000/v1` by default.
+File uploads are disabled. The default output limit is 8192 tokens and repetition
+detection is enabled; both can be changed in the UI.
 Expand the generation settings below the chat to set output length, sampling,
 penalties, seed, stop strings/token IDs and repetition detection for each turn.
 Stop lists accept JSON arrays (for example `["\nUser:"]`); leave them blank to
@@ -196,3 +283,21 @@ inherit the server defaults, or enter `[]` to disable that list.
 Set `JRWKV_API_URL`, `JRWKV_MODEL` and `JRWKV_API_KEY` to override the API connection;
 `JRWKV_UI_HOST` and `JRWKV_UI_PORT` control the UI listener. Gradio is optional and
 is not required to run the jrwkv API server.
+The source-tree entry `python examples/gradio_chat.py` remains available.
+
+## Stop the services
+
+For foreground launches, press `Ctrl+C` in the API terminal and in the Gradio
+terminal. The API and UI run as independent processes. Closing a browser tab
+leaves both services running; exiting the API process releases model VRAM.
+
+For background launches, find the relevant process IDs:
+
+```sh
+pgrep -af 'jrwkv[.]cli serve|jrwkv serve|jrwkv-chat|examples/gradio_chat[.]py'
+```
+
+Check the model path and command in the output to identify your instance, then
+run `kill -TERM PID` for each of its UI and API processes, replacing `PID` with
+the displayed number. Wait for the processes to exit. Requests in progress may
+be interrupted. Prefix-cache files remain on disk for subsequent starts.

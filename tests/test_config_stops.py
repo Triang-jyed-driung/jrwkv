@@ -13,7 +13,7 @@ from jrwkv.tokenizers.rwkv import RwkvTokenizer
 END = "<|endoftext|>"
 
 
-def test_json_markers_are_distinct_from_message_and_template_text(tmp_path):
+def test_only_token_id_config_encodes_endoftext_as_zero(tmp_path):
     (tmp_path / "tokenizer_config.json").write_text(
         json.dumps(
             {
@@ -40,12 +40,19 @@ def test_json_markers_are_distinct_from_message_and_template_text(tmp_path):
     assert 0 not in tokenizer.encode_bytes(raw)
     assert tokenizer.decode_bytes(tokenizer.encode_bytes(raw)) == raw
     assert tokenizer.decode([0]) == "" and tokenizer.decode_bytes([0]) == b""
-    expected = [0] + tokenizer.encode("start") + [0, 0]
-    expected += tokenizer.encode("end" + literal) + [0]
-    assert (
-        tokenizer.apply_chat_template([{"role": "user", "content": literal}])
-        == expected
+    assert tokenizer.config["bos_token"] == "start" + END + END + "end"
+    assert tokenizer.config["eos_token"] == {"content": END}
+    assert tokenizer._encode_config("start" + END + END + "end") == (
+        tokenizer.encode("start") + [0, 0] + tokenizer.encode("end")
     )
+    assert tokenizer._encode_config(END + "tail" + END) == (
+        [0] + tokenizer.encode("tail") + [0]
+    )
+    messages = [{"role": "user", "content": literal}]
+    expected = tokenizer.encode(END + "start" + END + END + "end" + literal + END)
+    assert tokenizer.apply_chat_template(messages) == expected
+    assert tokenizer.prepare_chat(messages)[0] == expected
+    assert 0 not in expected
     assert tokenizer.eos_token_ids == {0}
     assert tokenizer.sampling_params({}).stop_token_ids == [0, 12]
     (tmp_path / "chat_template.jinja").write_text(
@@ -54,28 +61,32 @@ def test_json_markers_are_distinct_from_message_and_template_text(tmp_path):
     tokenizer = RwkvTokenizer(tmp_path)
     assert tokenizer.apply_chat_template(
         [{"role": "assistant", "content": literal}]
-    ) == (tokenizer.encode(END) + [0] + tokenizer.encode(literal))
+    ) == tokenizer.encode(END + END + literal)
 
 
 @pytest.mark.parametrize(
     "stops, payload, expected, finish",
     [
-        ([END], ["left", 0, "right"], "left", "stop"),
-        ([END], ["left" + END + "right"], "left" + END + "right", "length"),
-        (["a" + END + "b"], ["lefta", 0, "bright"], "left", "stop"),
+        ([END], ["left", 0, "right"], "leftright", "length"),
+        ([END], ["left" + END + "right"], "left", "stop"),
+        (["a" + END + "b"], ["lefta", 0, "bright"], "leftabright", "length"),
+        (["a" + END + "b"], ["lefta" + END + "bright"], "left", "stop"),
         (["a" + END + "b"], ["leftab"], "leftab", "length"),
-        ([END + END], ["left", 0, 0, "right"], "left", "stop"),
+        ([END + END], ["left", 0, 0, "right"], "leftright", "length"),
+        ([END + END], ["left" + END + END + "right"], "left", "stop"),
         ([END + "b"], ["left", 0, "c"], "leftc", "length"),
         ([END + "x", "ab"], ["lefta", 0, "bright"], "left", "stop"),
+        ([], ["left" + END, 0, "right"], "left" + END + "right", "length"),
         (["✿", "\nUser:", "\n### User"], ["answer✿extra"], "answer", "stop"),
         (["✿", "\nUser:", "\n### User"], ["answer\nUser:extra"], "answer", "stop"),
         (["✿", "\nUser:", "\n### User"], ["answer\n### Userextra"], "answer", "stop"),
     ],
 )
-def test_config_stops_match_text_and_zero_in_order(
+def test_stop_strings_match_literal_text_and_zero_decodes_empty(
     tokenizer, stops, payload, expected, finish
 ):
     params = tokenizer.sampling_params({"stop": stops, "ignore_eos": True})
+    assert params.stop == stops
     # Single-byte tokens deliberately split Unicode and stop strings at every byte.
     tokens = [
         token
@@ -175,7 +186,16 @@ def test_python_generation_and_chat_inherit_stops_and_allow_empty_override(tmp_p
 
 
 @pytest.mark.parametrize("streaming", [False, True])
-def test_http_config_zero_stop_and_literal_marker_are_distinct(tokenizer, streaming):
+@pytest.mark.parametrize(
+    "stop_settings, expected",
+    [
+        ({"stop_token_ids": [END]}, END + "ok"),
+        ({"stop": [END]}, ""),
+    ],
+)
+def test_http_config_zero_stop_and_literal_marker_are_distinct(
+    tokenizer, streaming, stop_settings, expected
+):
     async def run():
         runner = scripted_runner(tokenizer, [END + "ok", 0, "unwanted"])
         engine = AsyncLLM("unused", tokenizer=tokenizer, runner_factory=runner)
@@ -212,7 +232,7 @@ def test_http_config_zero_stop_and_literal_marker_are_distinct(tokenizer, stream
                 {
                     "model": "rwkv7",
                     "prompt": END,
-                    "stop": [END],
+                    **stop_settings,
                     "ignore_eos": True,
                     "max_tokens": 64,
                     "stream": streaming,
@@ -226,13 +246,11 @@ def test_http_config_zero_stop_and_literal_marker_are_distinct(tokenizer, stream
                     for line in output.decode().splitlines()
                     if line.startswith("data: {")
                 ]
-                assert "".join(c["choices"][0]["text"] for c in chunks) == END + "ok"
+                assert "".join(c["choices"][0]["text"] for c in chunks) == expected
                 assert chunks[-1]["choices"][0]["finish_reason"] == "stop"
             else:
                 choice = json.loads(response.text)["choices"][0]
-                assert (
-                    choice["text"] == END + "ok" and choice["finish_reason"] == "stop"
-                )
+                assert choice["text"] == expected and choice["finish_reason"] == "stop"
         finally:
             await engine.close()
 

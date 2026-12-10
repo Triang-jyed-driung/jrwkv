@@ -16,7 +16,11 @@ def main():
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8000)
     serve.add_argument("--api-key", default=os.environ.get("JRWKV_API_KEY"))
-    serve.add_argument("--device", default="cuda:0")
+    serve.add_argument(
+        "--device",
+        default="cuda:0",
+        help="CUDA device, or a two-stage pipeline: cuda:0,cuda:1",
+    )
     serve.add_argument(
         "--consistency",
         choices=("strict", "none"),
@@ -32,6 +36,11 @@ def main():
         help="maximum concurrency, or graph sizes such as 1,2,4",
     )
     serve.add_argument("--max-num-batched-tokens", type=int, default=4096)
+    serve.add_argument(
+        "--pipeline-microbatch-size",
+        type=int,
+        help="two-GPU decode microbatch rows; default keeps the whole batch",
+    )
     serve.add_argument("--prefill-chunk-size", type=int, default=4096)
     serve.add_argument("--max-model-len", type=int, default=16384)
     serve.add_argument("--max-queue-size", type=int, default=1024)

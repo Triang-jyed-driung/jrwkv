@@ -154,7 +154,7 @@ def test_bundled_chat_profiles_need_only_checkpoint_path(tmp_path):
         }
     ]
     assert "### `lookup`" in render(tools=tools)
-    assert render(tools=tools).endswith("### Assistant\n<think></think")
+    assert render(tools=tools).endswith("### Assistant: <think></think")
     params = tokenizer.sampling_params({})
     assert params.temperature == 0.96 and params.penalty_decay == 0.994
     assert tuple(params.stop) == ("✿", "\nUser:", "\n### User")
@@ -242,7 +242,7 @@ def test_bundled_template_preserves_multiturn_token_prefix(
     )
     first = [{"role": "user", "content": "请回答。"}]
     second = first + [
-        {"role": "assistant", "content": answer},
+        {"role": "assistant", "reasoning": "", "content": answer},
         {"role": "user", "content": "继续。"},
     ]
     prompt = tokenizer.apply_chat_template(first, fake_cot_mode=fake)

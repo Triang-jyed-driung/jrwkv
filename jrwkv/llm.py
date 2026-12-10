@@ -42,10 +42,21 @@ class LLM:
 
         return self.loop.run(run())
 
-    def chat(self, messages, sampling_params=None, *, tools=None, fake_cot_mode=False):
+    def chat(
+        self,
+        messages,
+        sampling_params=None,
+        *,
+        tools=None,
+        fake_cot_mode=False,
+        thinking_mode="fake",
+    ):
         tokenizer = self.engine.tokenizer
         tokens = tokenizer.apply_chat_template(
-            messages, tools=tools, fake_cot_mode=fake_cot_mode
+            messages,
+            tools=tools,
+            fake_cot_mode=fake_cot_mode,
+            thinking_mode=thinking_mode,
         )
         params = tokenizer.sampling_params(
             sampling_params or {}, tools=tools, fake_cot_mode=fake_cot_mode

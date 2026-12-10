@@ -1,0 +1,23 @@
+{# All model-specific boundaries are template data; Python runs B -> T -> A. #}
+{%- set initial = output_context | default(none) -%}
+{%- if initial is none -%}
+    {# Compatibility for chat templates that do not export output_context. #}
+    {%- set state = namespace(prefix=': ', separator=': ', length=0) -%}
+    {%- for separator in ['✿', ': ', '\n'] -%}
+        {%- for suffix in ['<think></think', '<think>', '<think', ''] -%}
+            {%- set candidate = separator + suffix -%}
+            {%- if candidate | length > state.length and prompt.endswith(candidate) -%}
+                {%- set state.prefix, state.separator, state.length = candidate, separator, candidate | length -%}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endfor -%}
+    {%- if not state.length and prompt.endswith(':') -%}
+        {%- set state.prefix = ':' -%}
+    {%- endif -%}
+    {%- set initial = {'prefix': state.prefix, 'begin': state.separator + '<think>', 'auto': state.separator, 'end': '</think>', 'fallback_skip': 2} -%}
+{%- endif -%}
+{{- {
+    'initial': initial,
+    'markers': {'<tool_call>': 'tool', '**Tool Call:**': 'tool'} if tools else {},
+    'tool_pattern': '<tool_call>(.*?)</tool_call>|```(?:json)?\\s*(.*?)```' if tools else none
+} | tojson -}}

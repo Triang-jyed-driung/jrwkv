@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+import logging
 import math
 import os
 import struct
@@ -12,22 +13,49 @@ from pathlib import Path
 
 import torch
 
-from jrwkv.tokenizers.rwkv import RwkvTokenizer
+from jrwkv.io import RwkvTokenizer
 
 HEADER = struct.Struct("<8sQQ")
 MAGIC = b"JRWKV01\0"
+CACHE_ERRORS = (
+    OSError,
+    ValueError,
+    TypeError,
+    KeyError,
+    struct.error,
+    RuntimeError,
+    OverflowError,
+)
+logger = logging.getLogger(__name__)
 
 
 def read_header(path):
     with path.open("rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
         magic, length, elements = HEADER.unpack(stream.read(HEADER.size))
-        if magic != MAGIC or length > path.stat().st_size - HEADER.size:
+        if magic != MAGIC or not 0 < length <= size - HEADER.size:
             raise ValueError("Invalid state-cache header")
         data = json.loads(stream.read(length))
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("tokens"), list)
+        or not data["tokens"]
+        or any(type(token) is not int or token < 0 for token in data["tokens"])
+        or type(data.get("text_length")) is not int
+        or data["text_length"] <= 0
+        or not isinstance(data.get("shapes"), list)
+        or not data["shapes"]
+        or any(
+            not isinstance(shape, list)
+            or any(type(n) is not int or n <= 0 for n in shape)
+            for shape in data["shapes"]
+        )
+    ):
+        raise ValueError("Invalid state-cache metadata")
     offset = (HEADER.size + length + 63) // 64 * 64
     if (
         elements != sum(math.prod(shape) for shape in data["shapes"])
-        or path.stat().st_size != offset + elements * 4
+        or size != offset + elements * 4
     ):
         raise ValueError("Invalid state-cache payload size")
     return data, offset, elements
@@ -41,22 +69,54 @@ class BlockPool:
         self.entries = OrderedDict()
         if capacity:
             self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-            files = [
-                p
-                for p in self.directory.iterdir()
-                if p.is_file()
-                and len(p.name) == 40
-                and all(c in "0123456789abcdef" for c in p.name)
-            ]
-            for path in sorted(files, key=lambda p: p.stat().st_mtime_ns):
-                data, _, _ = read_header(path)
-                self.entries[path.name] = (tuple(data["tokens"]), data["text_length"])
+            files = []
+            for path in self.directory.iterdir():
+                if len(path.name) != 40 or any(
+                    c not in "0123456789abcdef" for c in path.name
+                ):
+                    continue
+                try:
+                    if not path.is_file():
+                        continue
+                    data, _, _ = self._read_entry(path)
+                    files.append(
+                        (
+                            path.stat().st_mtime_ns,
+                            path.name,
+                            (tuple(data["tokens"]), data["text_length"]),
+                        )
+                    )
+                except CACHE_ERRORS as error:
+                    self._discard(path, error)
+            for _, digest, entry in sorted(files):
+                self.entries[digest] = entry
             self._trim()
+
+    def _read_entry(self, path):
+        data, offset, elements = read_header(path)
+        text = self.text_key(data["tokens"])
+        if (
+            len(text) != data["text_length"]
+            or hashlib.sha1(text).hexdigest() != path.name
+        ):
+            raise ValueError("Cached prefix differs from its SHA-1 filename")
+        return data, offset, elements
+
+    def _unlink(self, path):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as error:
+            logger.warning("Cannot remove state cache %s: %s", path, error)
+
+    def _discard(self, path, error):
+        self.entries.pop(path.name, None)
+        logger.warning("Ignoring invalid state cache %s: %s", path, error)
+        self._unlink(path)
 
     def _trim(self):
         while len(self.entries) > self.capacity:
             digest, _ = self.entries.popitem(last=False)
-            (self.directory / digest).unlink(missing_ok=True)
+            self._unlink(self.directory / digest)
 
     def text_key(self, tokens):
         # Escape literal NUL bytes; token 0 remains a distinct semantic boundary.
@@ -91,10 +151,11 @@ class BlockPool:
             return None
         self.entries.move_to_end(best)
         path = self.directory / best
-        if not path.is_file():
-            del self.entries[best]
+        try:
+            os.utime(path, None)
+        except OSError as error:
+            self._discard(path, error)
             return self.match(tokens)
-        path.touch()
         return self.entries[best][0], path
 
     def resume_tokens(self, tokens, prefix):
@@ -107,16 +168,27 @@ class BlockPool:
         return result
 
     def restore(self, path, target, state):
-        data, offset, elements = read_header(path)
-        tensors = state.tensors()
-        if data["shapes"] != [list(t.shape[1:]) for t in tensors] or any(
-            t.dtype != torch.float32 for t in tensors
-        ):
-            raise ValueError("Cached state layout differs from the model")
-        packed = torch.from_file(
-            str(path), size=offset // 4 + elements, dtype=torch.float32
-        )
-        state.storage[target].copy_(packed[offset // 4 :])
+        try:
+            data, offset, elements = self._read_entry(path)
+            if self.entries.get(path.name) != (
+                tuple(data["tokens"]),
+                data["text_length"],
+            ):
+                raise ValueError("Cached prefix metadata changed")
+            tensors = state.tensors()
+            if data["shapes"] != [list(t.shape[1:]) for t in tensors] or any(
+                t.dtype != torch.float32 for t in tensors
+            ):
+                raise ValueError("Cached state layout differs from the model")
+            packed = torch.from_file(
+                str(path), size=offset // 4 + elements, dtype=torch.float32
+            )
+        except CACHE_ERRORS as error:
+            self._discard(path, error)
+            return False
+        # GPU failures are not cache misses; copying starts only after file validation.
+        state.restore_slot(target, packed[offset // 4 :])
+        return True
 
     def store(self, tokens, source, state):
         if not self.capacity:
@@ -128,7 +200,7 @@ class BlockPool:
             tensors = state.tensors()
             if any(t.dtype != torch.float32 for t in tensors):
                 raise ValueError("State cache requires FP32 tensors")
-            packed = state.storage[source].detach().cpu()
+            packed = state.pack_slot(source)
             data = dict(
                 tokens=list(tokens),
                 text_length=len(text),

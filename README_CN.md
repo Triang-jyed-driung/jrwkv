@@ -47,6 +47,18 @@ python -m pip install '.[serve]'
 jrwkv serve models/rwkv7/model.pth --served-model-name rwkv7 --max-num-seqs 4
 ```
 
+模型需要两张 GPU 时，加上 `--device cuda:0,cuda:1`，按层分成两个流水线阶段。
+各卡保留自己的状态，decode 使用分段 CUDA Graph。
+微批次设置见[双卡服务说明](docs/serving.md#two-gpu-layer-pipeline)。
+
+需要网页聊天界面时，安装 `python -m pip install '.[serve,ui]'`，保持 API 服务运行，
+在另一个终端执行 `jrwkv-chat`，打开 `http://127.0.0.1:7860`。
+支持流式回复、浏览器历史记录和生成参数设置，默认最大输出 8192 token、开启复读停止。
+
+关闭服务时，在 API 和 Gradio 各自的终端按 `Ctrl+C`。后台运行的进程可用
+`kill -TERM PID` 关闭；两者是独立进程，需要分别停止。API 进程退出后释放模型显存。
+查找后台进程的方法见[停止服务](docs/serving.md#stop-the-services)。
+
 服务默认监听 `http://127.0.0.1:8000`。发送文本续写请求：
 
 ```sh

@@ -52,6 +52,18 @@ See [model and chat configuration](docs/models.md).
 jrwkv serve models/rwkv7/model.pth --served-model-name rwkv7 --max-num-seqs 4
 ```
 
+For a model that needs two GPUs, add `--device cuda:0,cuda:1`. This uses a
+layer pipeline with local state on each GPU and per-stage decode graphs.
+See [two-GPU serving](docs/serving.md#two-gpu-layer-pipeline) for microbatch options.
+
+For a browser chat UI, install `python -m pip install '.[serve,ui]'`, keep the API
+server running, and run `jrwkv-chat` in another terminal. Open
+`http://127.0.0.1:7860` for streaming chat, saved history and generation settings.
+
+To stop, press `Ctrl+C` in each of the API and UI terminals. For background
+processes, use `kill -TERM PID`; stop both processes separately. Exiting the API
+process releases model VRAM. See [stopping services](docs/serving.md#stop-the-services).
+
 The server listens on `http://127.0.0.1:8000`. Send a text completion request:
 
 ```sh

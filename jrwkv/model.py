@@ -121,6 +121,13 @@ def load_weights(model, path):
 
 
 class RwkvStateLayer:
+    def __new__(cls, model, capacity):
+        if hasattr(model, "devices"):
+            from rwkv_native.pipeline import PipelineState
+
+            return PipelineState(model, capacity)
+        return super().__new__(cls)
+
     def __init__(self, model, capacity):
         self.capacity = capacity
         prototype = model.initial_state(1)
@@ -174,18 +181,33 @@ class RwkvStateLayer:
     def copy_state_slots(self, sources, targets):
         self.storage[targets] = self.storage[sources]
 
+    def pack_slot(self, slot):
+        return self.storage[slot].detach().cpu()
+
+    def restore_slot(self, slot, packed):
+        self.storage[slot].copy_(packed)
+
 
 class RwkvForCausalLM(nn.Module):
     def __init__(self, weights, device, *, consistency="strict"):
         super().__init__()
         self.config = validate_weights(weights)
-        self.native = FastRWKV7(
-            weights, device=device, precision="bf16", consistency=consistency
-        )
+        if isinstance(device, (list, tuple)):
+            from rwkv_native.pipeline import PipelineRWKV7
+
+            self.native = PipelineRWKV7(
+                weights, devices=device, consistency=consistency
+            )
+        else:
+            self.native = FastRWKV7(
+                weights, device=device, precision="bf16", consistency=consistency
+            )
         self.requires_grad_(False)
         self.eval()
 
     def forward(self, tokens, slots, state):
+        if getattr(self.native, "use_graphs", False) and tokens.shape[1] == 1:
+            return self.native.decode(tokens, slots, state)
         hidden, final = self.native.forward_features(tokens, state.select(slots))
         hidden = hidden[:, -1].contiguous()
         logits = self.compute_logits(hidden)

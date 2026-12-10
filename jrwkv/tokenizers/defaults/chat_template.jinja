@@ -12,6 +12,12 @@
     {%- endfor -%}
     {{- (clean.lines | join('\n')).rstrip(' \t\n') -}}
 {%- endmacro -%}
+{%- macro assistant_text(message) -%}
+    {%- if message.reasoning is defined and message.reasoning is not none -%}
+        {{- '<think>' + message.reasoning + '</think>' -}}
+    {%- endif -%}
+    {{- message.content or '' -}}
+{%- endmacro -%}
 {%- set history = namespace(has_tools=false) -%}
 {%- for message in messages -%}
     {%- if message.role == 'tool' or message.tool_calls | default([]) -%}
@@ -22,8 +28,11 @@
 {%- if prompt_style not in ['bot', 'assistant', 'function_calling'] -%}
     {{- raise_exception('Unsupported RWKV prompt style: ' + prompt_style) -}}
 {%- endif -%}
-{%- set think = '<think></think' -%}
 {%- set use_tools = tools or history.has_tools or prompt_style == 'function_calling' -%}
+{%- set separator = '✿' if prompt_style == 'bot' and not use_tools else ': ' -%}
+{%- set mode = thinking_mode | default('fake') -%}
+{%- set think_prompt = separator.rstrip(' ') if mode == 'auto' else separator + {'think': '<think', 'fake': '<think></think'}[mode] -%}
+{%- set output_context = {'prefix': think_prompt, 'begin': separator + '<think>', 'auto': separator, 'end': '</think>', 'fallback_skip': 2} -%}
 {%- if use_tools -%}
     {%- set output = namespace(parts=[], system=[]) -%}
     {%- for message in messages -%}
@@ -55,7 +64,7 @@
             {%- if message.role == 'user' -%}
                 {%- set output.parts = output.parts + ['### User', normalize(message.content, true)] -%}
             {%- elif message.role == 'assistant' -%}
-                {%- set output.parts = output.parts + ['### Assistant', think + '>' + (message.content or '')] -%}
+                {%- set output.parts = output.parts + ['### Assistant: ' + assistant_text(message)] -%}
                 {%- for tool_call in message.tool_calls | default([]) -%}
                     {%- set function = tool_call.function if tool_call.function is defined else tool_call -%}
                     {%- set arguments = function.arguments if function.arguments is string else function.arguments | tojson -%}
@@ -73,13 +82,13 @@
         {%- set output.parts = output.parts + ['### System'] + output.system -%}
     {%- endif -%}
     {%- if add_generation_prompt -%}
-        {%- set output.parts = output.parts + ['### Assistant', think] -%}
+        {%- set output.parts = output.parts + ['### Assistant' + think_prompt] -%}
     {%- endif -%}
     {{- output.parts | join('\n') -}}
 {%- else -%}
     {%- set output = namespace(parts=[]) -%}
     {%- for message in messages -%}
-        {%- set content = think + '>' + (message.content or '') if message.role == 'assistant' else normalize(message.content, message.role == 'user') -%}
+        {%- set content = assistant_text(message) if message.role == 'assistant' else normalize(message.content, message.role == 'user') -%}
         {%- if prompt_style == 'bot' -%}
             {%- set label = {'system': 'System', 'user': 'User', 'assistant': 'Bot'}.get(message.role) -%}
             {%- if label is none -%}
@@ -95,7 +104,7 @@
         {%- endif -%}
     {%- endfor -%}
     {%- if add_generation_prompt -%}
-        {%- set output.parts = output.parts + [('Bot✿' if prompt_style == 'bot' else 'Assistant: ') + think] -%}
+        {%- set output.parts = output.parts + [('Bot' if prompt_style == 'bot' else 'Assistant') + think_prompt] -%}
     {%- endif -%}
     {{- output.parts | join('\n' if prompt_style == 'bot' else '\n\n') -}}
 {%- endif -%}

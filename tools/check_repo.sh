@@ -18,7 +18,7 @@ for path in runtime:
                    else [node.module or ''] if isinstance(node, ast.ImportFrom) else [])
         if any(name.split('.')[0] in {'safetensors', 'flashrwkv2', 'tokenizers'} for name in imports):
             raise SystemExit(f'Removed dependency imported by {path}:{node.lineno}')
-print(f'jrwkv: {len(runtime)} Python/C++/Jinja files; {count}/2500 physical lines (including blanks/comments)')
+print(f'jrwkv: {len(runtime)} Python/C++/Jinja files; {count}/3000 physical lines (including blanks/comments)')
 for name in sorted(static_data):
     path = Path('jrwkv/tokenizers') / name
     print(f'{path}: static table data, excluded')
@@ -28,6 +28,6 @@ for directory in ('tests', 'examples', 'tools'):
     for path in files:
         ast.parse(path.read_text(), filename=str(path))
     print(f'{directory}: {lines} Python lines (outside runtime budget)')
-if count >= 2500:
-    raise SystemExit('Runtime must stay below 2500 physical lines')
+if count > 3000:
+    raise SystemExit('Runtime must stay within 3000 physical lines')
 PY

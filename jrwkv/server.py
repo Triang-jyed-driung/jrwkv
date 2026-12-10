@@ -5,14 +5,15 @@ import asyncio
 import hmac
 import json
 import logging
-import re
 import time
 import uuid
+from dataclasses import fields as dataclass_fields
 from dataclasses import replace
 
 from aiohttp import web
 
-from jrwkv.sampling_params import SAMPLING_FIELDS
+from jrwkv.io import Parser
+from jrwkv.sampling_params import SamplingParams
 
 logger = logging.getLogger(__name__)
 
@@ -24,95 +25,6 @@ def supported_fields(values, fields, context):
     if unknown:
         logger.warning("Ignoring unsupported %s fields: %s", context, sorted(unknown))
     return {key: value for key, value in values.items() if key in fields}
-
-
-class Parser:
-    def __init__(self, *, thinking=False, tools=False, prompt=""):
-        self.mode = "reasoning" if thinking or prompt.endswith("<think>") else "content"
-        self.tools = tools
-        self.pending = next(
-            (tag for tag in ("<think", "</think") if prompt.endswith(tag)), ""
-        )
-        self.markers = ("<think>", "</think>", "<tool_call>", "**Tool Call:**")
-
-    def parse_delta(self, text, finished=False):
-        self.pending += text
-        result = {"content": "", "reasoning": ""}
-        while self.mode != "tool":
-            matches = [
-                (index, marker)
-                for marker in self.markers
-                if (index := self.pending.find(marker)) >= 0
-            ]
-            if not matches:
-                hold = (
-                    0
-                    if finished
-                    else max(
-                        (
-                            length
-                            for marker in self.markers
-                            for length in range(
-                                1, min(len(marker), len(self.pending) + 1)
-                            )
-                            if self.pending.endswith(marker[:length])
-                        ),
-                        default=0,
-                    )
-                )
-                length = max(0, len(self.pending) - hold)
-                result[self.mode] += self.pending[:length]
-                self.pending = self.pending[length:]
-                break
-            index, marker = min(matches)
-            result[self.mode] += self.pending[:index]
-            self.pending = self.pending[index + len(marker) :]
-            if marker == "<think>":
-                self.mode = "reasoning"
-            elif marker == "</think>":
-                self.mode = "content"
-            elif self.tools:
-                self.mode = "tool"
-                self.pending = marker + self.pending
-            else:
-                result[self.mode] += marker
-        if finished and self.mode == "tool":
-            calls = []
-            payloads = re.findall(
-                r"<tool_call>(.*?)</tool_call>|```(?:json)?\s*(.*?)```",
-                self.pending,
-                re.DOTALL,
-            )
-            try:
-                for pair in payloads:
-                    value = json.loads(next(part for part in pair if part))
-                    values = value if isinstance(value, list) else [value]
-                    for value in values:
-                        if not isinstance(value.get("name"), str) or not isinstance(
-                            value.get("arguments", {}), (dict, str)
-                        ):
-                            raise ValueError("Invalid tool call")
-                        arguments = value.get("arguments", {})
-                        calls.append(
-                            {
-                                "id": "call_" + uuid.uuid4().hex,
-                                "type": "function",
-                                "function": {
-                                    "name": value["name"],
-                                    "arguments": arguments
-                                    if isinstance(arguments, str)
-                                    else json.dumps(arguments, ensure_ascii=False),
-                                },
-                            }
-                        )
-            except (ValueError, AttributeError, TypeError, StopIteration):
-                calls = []
-            if calls:
-                result["tool_calls"] = calls
-            else:
-                result["content"] += self.pending
-            self.pending = ""
-        return {key: value for key, value in result.items() if value}
 
 
 def error_response(message, status=400, *, code=None):
@@ -227,19 +139,8 @@ def create_app(engine, served_model_name="rwkv7", api_key=None):
     async def completion(request):
         body = await request.json()
         chat = request.path == "/v1/chat/completions"
-        fields = set(SAMPLING_FIELDS) | {
-            "model",
-            "n",
-            "max_tokens",
-            "seed",
-            "stop",
-            "stop_token_ids",
-            "ignore_eos",
-            "stop_on_repetition",
-            "stream",
-            "stream_options",
-            "user",
-        }
+        sampling_fields = {f.name for f in dataclass_fields(SamplingParams)}
+        fields = sampling_fields | {"model", "n", "stream", "stream_options", "user"}
         fields |= (
             {
                 "messages",
@@ -285,7 +186,14 @@ def create_app(engine, served_model_name="rwkv7", api_key=None):
             messages = [
                 supported_fields(
                     message,
-                    {"role", "content", "name", "tool_calls", "tool_call_id"},
+                    {
+                        "role",
+                        "content",
+                        "reasoning",
+                        "name",
+                        "tool_calls",
+                        "tool_call_id",
+                    },
                     "message",
                 )
                 for message in messages
@@ -313,6 +221,10 @@ def create_app(engine, served_model_name="rwkv7", api_key=None):
                     message["content"], str
                 ):
                     raise ValueError("Only text message content is supported")
+                if message.get("reasoning") is not None and not isinstance(
+                    message["reasoning"], str
+                ):
+                    raise ValueError("reasoning must be a string or null")
             if tools is not None:
                 if not isinstance(tools, list) or any(
                     not isinstance(t, dict)
@@ -340,17 +252,18 @@ def create_app(engine, served_model_name="rwkv7", api_key=None):
                 {}
                 if body.get("chat_template_kwargs") is None
                 else body["chat_template_kwargs"],
-                {"fake_cot_mode"},
+                {"fake_cot_mode", "thinking_mode"},
                 "chat_template_kwargs",
             )
             if type(kwargs.get("fake_cot_mode", False)) is not bool:
                 raise ValueError("fake_cot_mode must be boolean")
             fake = kwargs.get("fake_cot_mode", False)
-            prompt = await asyncio.to_thread(
-                engine.tokenizer.apply_chat_template,
+            prompt, output_rules = await asyncio.to_thread(
+                engine.tokenizer.prepare_chat,
                 messages,
                 tools=tools,
                 fake_cot_mode=fake,
+                thinking_mode=kwargs.get("thinking_mode", "fake"),
             )
         else:
             prompt = body.get("prompt")
@@ -359,20 +272,7 @@ def create_app(engine, served_model_name="rwkv7", api_key=None):
                 and any(type(token) is not int for token in prompt)
             ):
                 raise ValueError("prompt must be a string or one array of token IDs")
-        params = {
-            key: value
-            for key, value in body.items()
-            if key
-            in set(SAMPLING_FIELDS)
-            | {
-                "max_tokens",
-                "seed",
-                "stop",
-                "stop_token_ids",
-                "ignore_eos",
-                "stop_on_repetition",
-            }
-        }
+        params = {key: value for key, value in body.items() if key in sampling_fields}
         if chat and body.get("max_completion_tokens") is not None:
             if body.get("max_tokens") is not None:
                 logger.warning("Ignoring max_tokens in favor of max_completion_tokens")
@@ -387,8 +287,7 @@ def create_app(engine, served_model_name="rwkv7", api_key=None):
         identifier = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex
         created = int(time.time())
         generator = generate_choices(engine, prompt, params, identifier, count)
-        prompt_text = engine.tokenizer.decode(prompt) if chat else ""
-        parsers = [Parser(prompt=prompt_text, tools=bool(tools)) for _ in range(count)]
+        parsers = [Parser(output_rules) for _ in range(count)] if chat else []
         base = {
             "id": identifier,
             "object": "chat.completion.chunk"

@@ -9,10 +9,9 @@ import uuid
 from dataclasses import dataclass
 from os import PathLike
 
-from jrwkv.detokenizer import IncrementalDetokenizer, RequestOutput
+from jrwkv.io import IncrementalDetokenizer, RequestOutput, RwkvTokenizer
 from jrwkv.request import Request
 from jrwkv.scheduler import Scheduler
-from jrwkv.tokenizers.rwkv import RwkvTokenizer
 
 logger = logging.getLogger(__name__)
 
@@ -118,6 +117,7 @@ class AsyncLLM:
             self._deliver(request, error)
 
     def _worker(self):
+        runner = None
         try:
             factory = self.runner_factory
             if factory is None:
@@ -175,6 +175,9 @@ class AsyncLLM:
             self.error = error
             logger.exception("Model worker failed")
             self.loop.call_soon_threadsafe(self._fail, error)
+        finally:
+            if runner is not None and hasattr(runner, "close"):
+                runner.close()
 
     def _process_output(self, item):
         request, token, reason, skip = item

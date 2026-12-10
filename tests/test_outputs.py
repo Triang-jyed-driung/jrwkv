@@ -3,8 +3,8 @@ import math
 
 import pytest
 
+from jrwkv.io import Parser, RwkvTokenizer
 from jrwkv.sampling_params import SamplingParams
-from jrwkv.server import Parser
 
 
 @pytest.mark.parametrize(
@@ -47,7 +47,7 @@ def test_removed_min_p_is_rejected_and_checkpoint_default_is_ignored(tokenizer):
 
 
 def test_reasoning_and_tool_markers_split_across_chunks():
-    parser = Parser(tools=True)
+    parser = Parser(RwkvTokenizer().output_rules(tools=True))
     deltas = []
     for text in [
         "<thi",
@@ -68,7 +68,7 @@ def test_reasoning_and_tool_markers_split_across_chunks():
 @pytest.mark.parametrize("fake", [False, True])
 def test_partial_thinking_tag_in_chat_prompt(fake):
     prompt = "Bot✿<think></think" if fake else "Bot✿<think"
-    parser = Parser(prompt=prompt)
+    parser = Parser(RwkvTokenizer().output_rules(prompt))
     chunks = [">", "answer"] if fake else [">", "reason", "</thi", "nk>", "answer"]
     deltas = [parser.parse_delta(chunk) for chunk in chunks]
     deltas.append(parser.parse_delta("", finished=True))
@@ -77,7 +77,7 @@ def test_partial_thinking_tag_in_chat_prompt(fake):
 
 
 def test_malformed_tool_output_is_returned_as_content():
-    parser = Parser(tools=True)
+    parser = Parser(RwkvTokenizer().output_rules(tools=True))
     text = "<tool_call>invalid</tool_call>"
     result = parser.parse_delta(text, finished=True)
     assert result == {"content": text}
@@ -151,6 +151,6 @@ def test_stop_automaton_tables_are_shared_but_progress_is_independent(tokenizer)
 
     first = IncrementalDetokenizer(tokenizer, ("ab", "abc"))
     second = IncrementalDetokenizer(tokenizer, ("ab", "abc"))
-    assert first.matchers[0].edges is second.matchers[0].edges
+    assert first.matcher.edges is second.matcher.edges
     first.update(ord("a") + 1)
-    assert first.matchers[0].node != second.matchers[0].node
+    assert first.matcher.node != second.matcher.node

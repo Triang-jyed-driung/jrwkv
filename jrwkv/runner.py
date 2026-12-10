@@ -87,6 +87,7 @@ class GPUModelRunner:
         prefill_limit=None,
         state_dtype="float32",
         device="cuda:0",
+        pipeline_microbatch_size=None,
         consistency="strict",
         enforce_eager=False,
         prefix_cache_slots=8,
@@ -105,9 +106,35 @@ class GPUModelRunner:
             graph_sizes = sorted(set(graph_sizes))
             if not graph_sizes or graph_sizes[0] < 1 or graph_sizes[-1] != max_num_seqs:
                 raise ValueError("Graph sizes must end at max_num_seqs")
-        self.device = torch.device(device)
+        devices = str(device).split(",")
+        pipeline = len(devices) > 1
+        if pipeline_microbatch_size is not None and (
+            not pipeline
+            or type(pipeline_microbatch_size) is not int
+            or pipeline_microbatch_size < 1
+        ):
+            raise ValueError(
+                "pipeline_microbatch_size requires two devices and a positive integer"
+            )
+        pipeline_graphs = not enforce_eager
+        self.device = torch.device(devices[-1])
+        if pipeline:
+            enforce_eager = True
+            logger.info(
+                "Layer pipeline on %s; per-stage CUDA graphs: %s",
+                devices,
+                pipeline_graphs,
+            )
         torch.cuda.set_device(self.device)
-        self.model = load_model(model, self.device, adapter, consistency=consistency)
+        self.model = load_model(
+            model,
+            devices if pipeline else self.device,
+            adapter,
+            consistency=consistency,
+        )
+        if pipeline:
+            self.model.native.use_graphs = pipeline_graphs
+            self.model.native.microbatch_size = pipeline_microbatch_size
         logger.info(
             "RWKV execution consistency: %s", self.model.native.config.consistency
         )
@@ -161,6 +188,10 @@ class GPUModelRunner:
         self.sampling_states.index_copy_(0, rng_slots, rng)
         return sampled
 
+    def close(self):
+        if hasattr(self.model.native, "close"):
+            self.model.native.close()
+
     @torch.inference_mode()
     def add_requests(self, requests):
         if not requests:
@@ -187,9 +218,9 @@ class GPUModelRunner:
                     and len(tokens) > request.max_prompt_tokens
                 ):
                     continue
-                request.prompt_token_ids = tokens
-                self.prefix_cache.restore(source, slot, self.state)
-                request.num_computed_tokens = len(prefix)
+                if self.prefix_cache.restore(source, slot, self.state):
+                    request.prompt_token_ids = tokens
+                    request.num_computed_tokens = len(prefix)
 
     def forward_chunks(self, tokens, slots):
         offset = 0
@@ -273,4 +304,6 @@ class GPUModelRunner:
             self.model.native.config.consistency,
             "state-v1",
         )
+        if hasattr(self.model.native, "devices"):
+            signature += ("pipeline-state-v1", self.model.native.cut)
         return self.cache_root / hashlib.sha1(repr(signature).encode()).hexdigest()

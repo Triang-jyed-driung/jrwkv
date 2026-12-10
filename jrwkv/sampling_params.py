@@ -2,20 +2,6 @@
 import math
 from dataclasses import dataclass, fields
 
-# A surrogate cannot occur in valid UTF-8 text; it represents token 0 in settings.
-EOS_MARKER = "\ud800"
-
-
-def parse_config(value):
-    if isinstance(value, str):
-        return EOS_MARKER.join(value.split("<|endoftext|>"))
-    if isinstance(value, list):
-        return [parse_config(item) for item in value]
-    if isinstance(value, dict):
-        return {key: parse_config(item) for key, item in value.items()}
-    return value
-
-
 SAMPLING_FIELDS = (
     "temperature",
     "top_k",
@@ -42,13 +28,7 @@ class SamplingParams:
     stop_on_repetition: bool = False
 
     def __post_init__(self):
-        for name in (
-            "temperature",
-            "top_p",
-            "presence_penalty",
-            "frequency_penalty",
-            "penalty_decay",
-        ):
+        for name in (n for n in SAMPLING_FIELDS if n != "top_k"):
             value = getattr(self, name)
             if (
                 isinstance(value, bool)
