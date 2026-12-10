@@ -19,7 +19,7 @@ def main():
     serve.add_argument(
         "--device",
         default="cuda:0",
-        help="CUDA device, or a two-stage pipeline: cuda:0,cuda:1",
+        help="GPU device, or a two-stage pipeline: cuda:0,cuda:1",
     )
     serve.add_argument(
         "--consistency",

@@ -30,6 +30,7 @@ coverage.xml
 *.cubin
 *.fatbin
 *.ptx
+*.hip
 *.sass
 *.ncu-rep
 *.nsys-rep

@@ -42,4 +42,4 @@ ignore = ["B905"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--import-mode=importlib"
-markers = ["gpu: requires CUDA, local native operators"]
+markers = ["gpu: requires CUDA or ROCm, local native operators"]

@@ -97,7 +97,7 @@ class GPUModelRunner:
         tokenizer=None,
     ):
         if not torch.cuda.is_available():
-            raise RuntimeError("A working NVIDIA CUDA device is required")
+            raise RuntimeError("A working CUDA or ROCm GPU is required")
         if state_dtype != "float32":
             raise ValueError("rwkv_native requires float32 recurrent state")
         if type(prefix_cache_slots) is not int or prefix_cache_slots < 0:
@@ -304,6 +304,9 @@ class GPUModelRunner:
             self.model.native.config.consistency,
             "state-v1",
         )
+        if torch.version.hip:
+            arch = torch.cuda.get_device_properties(self.device).gcnArchName
+            signature += ("hip", arch)
         if hasattr(self.model.native, "devices"):
             signature += ("pipeline-state-v1", self.model.native.cut)
         return self.cache_root / hashlib.sha1(repr(signature).encode()).hexdigest()

@@ -2,7 +2,7 @@
 
 [中文](README_CN.md)
 
-jrwkv runs RWKV-7 language models on a single NVIDIA GPU, with a Python API
+jrwkv runs RWKV-7 language models on NVIDIA CUDA and AMD ROCm GPUs, with a Python API
 and HTTP endpoints for text completion and chat. It is derived from
 [irwkv](https://github.com/rwkv-org/irwkv/).
 
@@ -15,12 +15,14 @@ and default chat configuration are included, so only a checkpoint is required.
 Requirements:
 
 - Python 3.11 or newer.
-- CUDA-enabled PyTorch 2.5 or newer, with a Python version supported by that release.
-- An NVIDIA GPU with compute capability 8.0 or newer and sufficient VRAM.
-- A CUDA Toolkit compatible with your PyTorch build, a C++ compiler and Ninja.
+- GPU-enabled PyTorch, with a Python version supported by that release.
+- NVIDIA: PyTorch 2.5 or newer, an SM80+ GPU and a matching CUDA Toolkit.
+- AMD: ROCm-enabled PyTorch and a matching HIP development toolkit.
+- Sufficient GPU memory, a C++ compiler and Ninja.
 
-Install CUDA-enabled PyTorch for your environment first. Make sure `nvcc --version`
-works and `torch.cuda.is_available()` returns `True`. From the repository root:
+Install the appropriate [PyTorch build](https://pytorch.org/get-started/locally/)
+first. Check `nvcc --version` (NVIDIA) or `hipcc --version` (AMD), and verify that
+`torch.cuda.is_available()` returns `True`. From the repository root:
 
 ```sh
 python -m pip install 'setuptools>=77' wheel ninja
@@ -34,6 +36,11 @@ For Python-only text generation, replace the last command with
 
 Native extensions compile during installation or first use, so the first startup
 can take longer. No Rust toolchain is needed.
+
+ROCm uses the same `cuda:0` device names and command-line options. The installed
+PyTorch build selects the backend automatically. `ROCM_HOME` can select a HIP
+toolkit; `PYTORCH_ROCM_ARCH=gfx90a` targets MI250 when building extensions.
+The `rapid-sampling-cuda` distribution name remains unchanged on AMD.
 
 ## Prepare a model
 
@@ -108,8 +115,7 @@ See [Python API](docs/python.md) for chat, asynchronous streaming and weight rep
 
 Execution uses BF16 weights and FP32 recurrent state. Quantized checkpoints and
 standalone LoRA/NoRA adapters are not supported; merge adapters into a dense
-checkpoint before loading. A single instance uses one GPU. For multiple GPUs,
-run separate instances and route requests between them.
+checkpoint before loading. An instance can use one GPU or a two-GPU layer pipeline.
 
 The HTTP API supports text Completions and Chat Completions. Set `"n": 4` to
 request four answers, including in streaming mode. Multimodal input, Responses API, logprobs and constrained decoding are

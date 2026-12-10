@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-jrwkv 是单 NVIDIA GPU 的 RWKV-7 推理服务，提供 Python API，以及文本续写和聊天 HTTP 接口，
+jrwkv 是支持 NVIDIA CUDA 和 AMD ROCm GPU 的 RWKV-7 推理服务，提供 Python API，以及文本续写和聊天 HTTP 接口，
 源于 [irwkv](https://github.com/rwkv-org/irwkv/)。
 
 支持直接加载官方密集 `.pth` 权重、连续批处理、流式输出、前缀缓存和请求取消。
@@ -13,11 +13,12 @@ jrwkv 是单 NVIDIA GPU 的 RWKV-7 推理服务，提供 Python API，以及文�
 运行环境：
 
 - Python 3.11 或更新版本。
-- CUDA 版 PyTorch 2.5 或更新版本，所选版本需支持当前 Python。
-- 计算能力 8.0 或以上、显存足够的 NVIDIA GPU。
-- 与 PyTorch 构建版本匹配的 CUDA Toolkit、C++ 编译器和 Ninja。
+- 支持当前 Python 版本的 GPU 版 PyTorch。
+- NVIDIA：PyTorch 2.5 或更新版本、SM80 或以上 GPU，以及匹配的 CUDA Toolkit。
+- AMD：ROCm 版 PyTorch，以及匹配的 HIP 开发工具链。
+- 足够的 GPU 显存、C++ 编译器和 Ninja。
 
-先安装适合当前环境的 CUDA 版 PyTorch，确认 `nvcc --version` 可用，
+先安装适合当前环境的 [PyTorch](https://pytorch.org/get-started/locally/)，确认 NVIDIA 的 `nvcc --version` 或 AMD 的 `hipcc --version` 可用，
 且 `torch.cuda.is_available()` 返回 `True`。然后在仓库根目录执行：
 
 ```sh
@@ -31,6 +32,10 @@ python -m pip install '.[serve]'
 需要 Python 聊天接口时使用 `python -m pip install '.[chat]'`。
 
 原生扩展会在安装或首次使用时编译，因此首次启动耗时较长。不需要 Rust 工具链。
+
+ROCm 同样使用 `cuda:0` 设备名和现有启动参数，后端由安装的 PyTorch 自动选择。
+可用 `ROCM_HOME` 指定 HIP 工具链，用 `PYTORCH_ROCM_ARCH=gfx90a` 指定 MI250 编译目标。
+AMD 环境中的采样包仍名为 `rapid-sampling-cuda`。
 
 ## 准备模型
 
@@ -99,8 +104,8 @@ with LLM("models/rwkv7/model.pth", max_num_seqs=4) as model:
 ## 支持范围
 
 运行时使用 BF16 权重和 FP32 循环状态。不支持量化权重或独立 LoRA/NoRA 适配器；
-使用适配器训练结果时，应先合并并导出密集权重。单个实例使用一张 GPU；
-多 GPU 部署可启动多个独立实例，由外部服务分发请求。
+使用适配器训练结果时，应先合并并导出密集权重。单个实例可使用一张 GPU，
+或使用两张 GPU 按层流水线运行。
 
 HTTP 接口支持文本 Completions 和 Chat Completions，设置 `"n": 4` 可在单次请求中获取四个回答，也支持流式输出。
 暂不支持多模态输入、Responses API、logprobs 和约束解码。
