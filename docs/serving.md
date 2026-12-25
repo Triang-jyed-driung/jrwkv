@@ -87,6 +87,23 @@ penalties contiguously, allowing a single CPU/GPU transfer per save or restore.
 RNG is temporary execution state, not part of cache snapshots. Unused graph rows
 may advance their RNG normally; their sampling results are discarded.
 
+## Measure HTTP decode throughput
+
+The benchmark loads a separate model and runs a local chat server and client.
+Use a GPU with enough free memory for the model and the requested batch size.
+This command sends 192 simultaneous single-answer requests.
+
+```sh
+python tools/benchmark_api.py models/rwkv7/model.pth --batch-size 192 --consistency none
+```
+
+Add `--stream` to measure SSE, or `--n 4` to send 48 requests with four choices
+each. The benchmark uses one graph size, disables prefix caching and ignores EOS
+to keep the output length fixed. Pass `--stop` for each text stop to test.
+Throughput includes HTTP and prefill. The median and p95 gaps measure time
+between successive full-batch decode calls in the worker. They exclude work
+inside the model runner, including graph input preparation.
+
 ## Two-GPU layer pipeline
 
 To serve a checkpoint that exceeds one GPU's memory:
@@ -99,6 +116,8 @@ jrwkv serve models/rwkv7/model.pth --device cuda:0,cuda:1 \
 The native backend places the first half of the layers on the first GPU and the
 remaining layers and output head on the second. Each GPU retains its own recurrent
 states; only hidden activations and the first layer's value cross the boundary.
+At startup the pipeline verifies cross-device copies. If copied values differ,
+it logs a warning and routes transfers through host memory, which can reduce throughput.
 Prefill uses bounded temporal microbatches and separate stage workers. Decode uses
 per-stage CUDA graphs; `--enforce-eager` disables them for diagnostics. Graphs are
 captured on first use, so warm up the batch sizes before measuring latency.
@@ -159,6 +178,11 @@ answers queue for a slot. `n` must be a positive integer no greater than
 For example, with six active slots, a running `n=5` request leaves one slot for
 a second `n=4` request. Each completed answer frees a slot for the next queued
 answer; the second request does not wait for the entire first request to finish.
+
+Each request processes its prompt once, even with `--prefix-cache-slots 0`.
+Before sampling the first token, the server copies the recurrent state and logits
+to the active choices. If more choices are queued, the server keeps one snapshot
+in host memory until all of them have started or been cancelled.
 
 Both generation endpoints accept `"stop_on_repetition": true` (default: false).
 An answer stops when the same 20-token sequence occurs three times, including

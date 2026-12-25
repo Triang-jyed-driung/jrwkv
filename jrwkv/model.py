@@ -182,7 +182,7 @@ class RwkvStateLayer:
         self.storage[targets] = self.storage[sources]
 
     def pack_slot(self, slot):
-        return self.storage[slot].detach().cpu()
+        return self.storage[slot].detach().to("cpu", copy=True)
 
     def restore_slot(self, slot, packed):
         self.storage[slot].copy_(packed)

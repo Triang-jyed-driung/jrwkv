@@ -49,8 +49,13 @@ class Scheduler:
             request = self.waiting.popleft()
             if request.cancelled:
                 self.requests.pop(request.request_id, None)
+                request.release_prefill()
                 continue
             request.slot = self.free.popleft()
+            group = request.shared_prefill
+            if group is not None and group.prompt_token_ids is not None:
+                request.prompt_token_ids = group.prompt_token_ids
+                request.num_computed_tokens = len(group.prompt_token_ids)
             self.running[request.request_id] = request
             admitted.append(request)
         return admitted
@@ -60,51 +65,82 @@ class Scheduler:
         if request is None:
             return
         request.cancelled = True
+        request.release_prefill()
         if self.running.pop(request_id, None) is not None:
             self.free.append(request.slot)
         else:
             self.waiting.remove(request)
 
     def schedule(self, prefill=True):
-        requests = [r for r in self.running.values() if r.is_prefill == prefill]
         if not prefill:
+            if all(r.output_token_ids for r in self.running.values()):
+                return SchedulerOutput(
+                    tuple(self.running.values()), (1,) * len(self.running)
+                )
+            requests = [
+                r
+                for r in self.running.values()
+                if not r.is_prefill and r.shared_prefill is None
+            ]
             return SchedulerOutput(
                 tuple(requests), tuple(int(bool(r.output_token_ids)) for r in requests)
             )
-        if requests:
-            offset = self.prefill_cursor % len(requests)
-            requests = requests[offset:] + requests[:offset]
-            self.prefill_cursor += 1
-        budget = self.max_num_batched_tokens - sum(
-            bool(r.output_token_ids) for r in self.running.values() if not r.is_prefill
-        )
-        selected, counts = [], []
-        for request in requests:
-            if not budget:
-                break
-            count = min(
-                len(request.prompt_token_ids) - request.num_computed_tokens,
-                self.prefill_limit.value,
-                budget,
-            )
+        # Rotate prompts, keeping the same source slot across prefill chunks.
+        groups = {}
+        budget = self.max_num_batched_tokens
+        for request in self.running.values():
+            if request.output_token_ids:
+                budget -= 1
+            elif request.is_prefill or request.shared_prefill is not None:
+                key = request.shared_prefill or request.request_id
+                groups.setdefault(key, []).append(request)
+        if not groups:
+            return SchedulerOutput((), ())
+        prompts = list(groups.values())
+        offset = self.prefill_cursor % len(prompts)
+        prompts = prompts[offset:] + prompts[:offset]
+        self.prefill_cursor += 1
+        selected, counts, copies = [], [], []
+        for choices in prompts:
+            request = choices[0]
+            remaining = len(request.prompt_token_ids) - request.num_computed_tokens
+            if remaining and not budget:
+                continue
+            count = min(remaining, self.prefill_limit.value, budget)
             selected.append(request)
             counts.append(count)
             budget -= count
-        return SchedulerOutput(tuple(selected), tuple(counts))
+            if count == remaining and request.shared_prefill is not None:
+                copies.append(tuple(choices))
+                selected.extend(choices[1:])
+                counts.extend([0] * (len(choices) - 1))
+        return SchedulerOutput(tuple(selected), tuple(counts), tuple(copies))
 
     def update(self, batch, sampled, eos_token_ids):
         results = []
         expected = batch.sample_indices
         if len(sampled) != len(expected):
             raise RuntimeError("Sample count differs from scheduled requests")
-        sampled = dict(zip(expected, sampled))
+        for choices in batch.prefill_groups:
+            source = choices[0]
+            source.shared_prefill.prompt_token_ids = source.prompt_token_ids
+            for choice in choices[1:]:
+                choice.prompt_token_ids = source.prompt_token_ids
+                choice.num_computed_tokens = len(source.prompt_token_ids)
+        # Decode rows all produce one sample in order. Only partial prefill
+        # needs an index mapping.
+        partial = len(expected) != len(batch.requests)
+        if partial:
+            sampled = dict(zip(expected, sampled))
         for i, (request, count) in enumerate(zip(batch.requests, batch.counts)):
             request.num_computed_tokens += count
-            if i not in sampled:
+            if partial and i not in sampled:
                 continue
             token = sampled[i]
             if type(token) is not int or token < 0:
                 raise RuntimeError("Model returned an invalid sampled token")
+            if request.shared_prefill is not None:
+                request.release_prefill()
             request.output_token_ids.append(token)
             params = request.sampling_params
             stop = token in (params.stop_token_ids or ()) or (
@@ -112,7 +148,7 @@ class Scheduler:
             )
             reason = (
                 "stop"
-                if stop or request.repetition_detected()
+                if stop or (params.stop_on_repetition and request.repetition_detected())
                 else "length"
                 if len(request.output_token_ids) >= params.max_tokens
                 else None

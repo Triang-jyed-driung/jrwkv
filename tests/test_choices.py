@@ -16,9 +16,14 @@ from jrwkv.server import create_app, generate_choices
 def test_four_choices_queue_stream_and_count_usage(
     tokenizer, runner_factory, chat, streaming
 ):
+    prefilled = []
+
     class Runner(runner_factory):
         def execute_model(self, batch):
             super().execute_model(batch)
+            for request, count in zip(batch.requests, batch.counts):
+                if request.is_prefill:
+                    prefilled.extend(request.input_tokens(count))
             return [
                 98 + batch.requests[i].sampling_params.seed - 42
                 for i in batch.sample_indices
@@ -31,6 +36,8 @@ def test_four_choices_queue_stream_and_count_usage(
             runner_factory=Runner,
             max_num_seqs=2,
             max_queue_size=8,
+            prefill_chunk_size=1,
+            prefix_cache_slots=0,
         )
         await engine.start()
         app = create_app(engine)
@@ -115,6 +122,7 @@ def test_four_choices_queue_stream_and_count_usage(
                 if chat
                 else tokenizer.encode("hi")
             )
+            assert prefilled == prompt
             assert usage == {
                 "prompt_tokens": len(prompt),
                 "completion_tokens": 12,
@@ -318,6 +326,210 @@ def test_http_repetition_stop_applies_to_each_queued_choice(
                 text = choice["message"]["content"] if chat else choice["text"]
                 assert text == "b" * 22 and choice["finish_reason"] == "stop"
         finally:
+            await engine.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "slots,cached",
+    [(4, None), (2, None), (1, None), (2, b" t"), (2, b" the suffix")],
+)
+def test_shared_prefill_state_logits_and_sampling(
+    slots, cached, tmp_path, tokenizer, monkeypatch
+):
+    import torch
+
+    from jrwkv.cache import BlockPool
+    from jrwkv.model import RwkvStateLayer
+    from jrwkv.request import Request, SharedPrefill
+    from jrwkv.runner import GPUModelRunner, rapid_sampling
+    from jrwkv.scheduler import Scheduler
+
+    scheduler = Scheduler(slots, max_num_batched_tokens=4, prefill_chunk_size=1)
+    group = SharedPrefill(4)
+    prompt = tokenizer.encode(" the suffix")
+    choices = [
+        Request(
+            str(i),
+            prompt,
+            SamplingParams(seed=42 + i, max_tokens=2),
+            shared_prefill=group,
+        )
+        for i in range(4)
+    ]
+    for request in choices:
+        scheduler.add_request(request)
+
+    # Exercise the real slot layout, runner and sampler dispatch on CPU.
+    prototype = SimpleNamespace(
+        attention=[torch.empty(1, 1)],
+        channel=[torch.empty(1, 1)],
+        wkv=[torch.empty(1, 1, 1, 1)],
+    )
+    native = SimpleNamespace(
+        initial_state=lambda _: prototype, weight=lambda _: torch.empty(128, 1)
+    )
+    state = RwkvStateLayer(native, slots)
+    pool = BlockPool(tmp_path / "cache", int(cached is not None), tokenizer)
+    prefix = [byte + 1 for byte in cached or b""]
+    if prefix:
+        state.storage[0, :-128].fill_(sum(prefix))
+        pool.store(prefix, 0, state)
+    resumed = pool.resume_tokens(prompt, prefix) if prefix else prompt
+    prefilled, packed = [], []
+    pack_slot = state.pack_slot
+
+    def pack(slot):
+        packed.append(slot)
+        return pack_slot(slot)
+
+    def model(tokens, indices, state):
+        for row, slot in zip(tokens.tolist(), indices.tolist()):
+            if state.last_penalty[slot, 0] == 0:
+                prefilled.extend(row)
+            else:
+                assert row == [state.last_penalty[slot, 0].item()]
+            state.storage[slot, :-128] += sum(row)
+
+    def sample_rows(logits, penalties, rng, parameters, active):
+        tokens = rng[:, 0] + 56
+        expected = sum(resumed) + penalties[:, 0]
+        assert torch.equal(logits[:, 0], expected)
+        assert torch.equal(penalties[:, 0] != 0, rng[:, 1] != 0)
+        penalties[:, 0] = tokens
+        rng[:, 1] += 1
+        # The source stops immediately, freeing its slot for another choice.
+        return torch.where(tokens == 98, 0, tokens)
+
+    monkeypatch.setattr(state, "pack_slot", pack)
+    monkeypatch.setattr(
+        rapid_sampling, "create_rng", lambda seed, n: torch.tensor([seed, 0])
+    )
+    monkeypatch.setattr(rapid_sampling, "sample_rows", sample_rows)
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.device, runner.graphs, runner.vocab_size = "cpu", {}, 128
+    runner.model, runner.state, runner.prefix_cache = model, state, pool
+    runner.prefill_limit = scheduler.prefill_limit
+    runner.penalties = state.last_penalty
+    runner.parameters = torch.empty(slots, 6)
+    runner.sampling_states = torch.empty(slots, 2, dtype=torch.int64)
+    while scheduler.requests:
+        runner.add_requests(scheduler.admit())
+        for prefill in (True, False):
+            batch = scheduler.schedule(prefill)
+            sampled = runner.execute_model(batch)
+            if prefill and not sampled:
+                # Padded graph rows may advance any currently unused RNG.
+                runner.sampling_states.fill_(-1)
+            for i in batch.sample_indices:
+                request = batch.requests[i]
+                if not request.output_token_ids:
+                    assert (state.storage[request.slot, :-128] == sum(resumed)).all()
+            scheduler.update(batch, sampled, {0})
+    assert prefilled == resumed[len(prefix) :]
+    assert [r.output_token_ids for r in choices] == [
+        [0],
+        [99, 99],
+        [100, 100],
+        [101, 101],
+    ]
+    assert all(
+        r.prompt_token_ids == resumed and r.prompt_tokens == len(prompt)
+        for r in choices
+    )
+    assert group.remaining == 0 and group.snapshot is None
+    if not cached:
+        assert len(packed) == int(slots < len(choices))
+        assert not pool.directory.exists()
+
+
+@pytest.mark.parametrize("final_only", [False, True])
+@pytest.mark.parametrize("stops", [(), ("xy",)])
+def test_batch_192_output_delivery(tokenizer, runner_factory, final_only, stops):
+    # UTF-8 spans three steps. A string stop spans two more, otherwise EOS
+    # finishes the choice without adding its token to the decoded text.
+    tokens = [b + 1 for b in "你xy".encode()] + [0]
+    deliveries = []
+
+    class Runner(runner_factory):
+        def execute_model(self, batch):
+            return [tokens[len(r.output_token_ids)] for r in batch.requests]
+
+    class Engine(AsyncLLM):
+        def _deliver_batch(self, outputs):
+            deliveries.append(len(outputs))
+            super()._deliver_batch(outputs)
+
+    async def run():
+        engine = Engine(
+            "unused", tokenizer=tokenizer, runner_factory=Runner, max_num_seqs=192
+        )
+        await engine.start()
+        try:
+            outputs = [[] for _ in range(192)]
+            async for index, result in generate_choices(
+                engine,
+                [1],
+                SamplingParams(max_tokens=10, stop=stops),
+                "batch",
+                192,
+                final_only=final_only,
+            ):
+                outputs[index].append(result)
+            count = 5 if stops else 6
+            steps = 1 if final_only else count
+            assert deliveries == [192] * steps
+            for items in outputs:
+                assert len(items) == steps
+                assert "".join(r.text for r in items) == ("你" if stops else "你xy")
+                assert items[-1].finish_reason == "stop"
+                assert items[-1].completion_tokens == count
+            assert engine.completed == 192
+            assert engine.generated_tokens == 192 * count
+            assert not engine.requests
+        finally:
+            await engine.close()
+
+    asyncio.run(run())
+
+
+def test_cancel_before_first_final_output_frees_every_choice(tokenizer, runner_factory):
+    import threading
+
+    started, release = threading.Event(), threading.Event()
+
+    class Runner(runner_factory):
+        def execute_model(self, batch):
+            started.set()
+            assert release.wait(5)
+            return super().execute_model(batch)
+
+    async def run():
+        engine = AsyncLLM(
+            "unused", tokenizer=tokenizer, runner_factory=Runner, max_num_seqs=2
+        )
+        await engine.start()
+        try:
+            stream = generate_choices(
+                engine, [1], SamplingParams(), "pending", 5, final_only=True
+            )
+            first = asyncio.create_task(anext(stream))
+            assert await asyncio.to_thread(started.wait, 5)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            assert not engine.requests
+            release.set()
+            results = [
+                item
+                async for item in engine.generate([2], SamplingParams(max_tokens=1))
+            ]
+            assert results[-1].finish_reason == "length"
+            assert not engine.scheduler.requests
+            assert sorted(engine.scheduler.free) == [0, 1]
+        finally:
+            release.set()
             await engine.close()
 
     asyncio.run(run())

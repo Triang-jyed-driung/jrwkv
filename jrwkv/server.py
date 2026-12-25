@@ -7,6 +7,7 @@ import json
 import logging
 import time
 import uuid
+from contextlib import aclosing
 from dataclasses import fields as dataclass_fields
 from dataclasses import replace
 
@@ -41,17 +42,43 @@ def error_response(message, status=400, *, code=None):
     )
 
 
-async def generate_choices(engine, prompt, params, identifier, count):
-    generators = [
-        engine.generate(
-            prompt,
+async def generate_choices(
+    engine, prompt, params, identifier, count, *, final_only=False
+):
+    choices = [
+        (
+            f"{identifier}-{i}",
             replace(params, seed=(params.seed + i) % 2**63)
             if params.seed is not None
             else params,
-            f"{identifier}-{i}",
         )
         for i in range(count)
     ]
+    if hasattr(engine, "stream_choices"):
+        # The event loop already knows which choice has data. Avoid scheduling
+        # a task and waiting for it to finish for every generated token.
+        ready = asyncio.Queue() if count > 1 else None
+        async with engine.stream_choices(
+            prompt, choices, final_only=final_only, ready=ready
+        ) as streams:
+            remaining = count
+            while remaining:
+                index = await ready.get() if ready is not None else 0
+                result = await anext(streams[index])
+                yield index, result
+                if result.finish_reason:
+                    remaining -= 1
+                    await streams[index].aclose()
+        return
+
+    # Compatibility for engines exposing only generate().
+    generators = [engine.generate(prompt, p, name) for name, p in choices]
+    async with aclosing(merge_streams(generators)) as merged:
+        async for item in merged:
+            yield item
+
+
+async def merge_streams(generators):
     pending = {asyncio.create_task(anext(g)): i for i, g in enumerate(generators)}
     try:
         while pending:
@@ -286,7 +313,9 @@ def create_app(engine, served_model_name="rwkv7", api_key=None):
             prompt = await asyncio.to_thread(engine.tokenizer.encode, prompt)
         identifier = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex
         created = int(time.time())
-        generator = generate_choices(engine, prompt, params, identifier, count)
+        generator = generate_choices(
+            engine, prompt, params, identifier, count, final_only=not streaming
+        )
         parsers = [Parser(output_rules) for _ in range(count)] if chat else []
         base = {
             "id": identifier,
@@ -358,11 +387,6 @@ def create_app(engine, served_model_name="rwkv7", api_key=None):
                 )
                 totals[index] = result.completion_tokens
                 choices[index]["finish_reason"] = reason
-                usage = {
-                    "prompt_tokens": result.prompt_tokens,
-                    "completion_tokens": sum(totals),
-                    "total_tokens": result.prompt_tokens + sum(totals),
-                }
                 if streaming:
                     if chat:
                         if "tool_calls" in delta:
@@ -396,6 +420,12 @@ def create_app(engine, served_model_name="rwkv7", api_key=None):
                     index, result = await anext(generator)
                 except StopAsyncIteration:
                     break
+            completion_tokens = sum(totals)
+            usage = {
+                "prompt_tokens": result.prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": result.prompt_tokens + completion_tokens,
+            }
             if streaming:
                 if options.get("include_usage"):
                     await send({**base, "choices": [], "usage": usage})

@@ -2,7 +2,7 @@
 import pytest
 
 from jrwkv.cache import BlockPool
-from jrwkv.request import Request
+from jrwkv.request import Request, SharedPrefill
 from jrwkv.sampling_params import SamplingParams
 from jrwkv.scheduler import Scheduler
 
@@ -116,6 +116,44 @@ def test_complete_prefix_samples_without_consuming_another_token():
     assert item.num_computed_tokens == 2
     assert scheduler.schedule(False).counts == (1,)
     assert item.input_tokens(1) == [9]
+
+
+def test_identical_prompts_share_only_within_their_own_request():
+    scheduler = Scheduler(4, 4, 3)
+    groups = [SharedPrefill(2), SharedPrefill(2)]
+    for i in range(4):
+        item = request(str(i), [1, 2, 3])
+        item.shared_prefill = groups[i // 2]
+        scheduler.add_request(item)
+    first, second, third, fourth = scheduler.admit()
+    batch = scheduler.schedule()
+    assert batch.requests == (first, second, third)
+    assert batch.counts == (3, 0, 1)
+    assert batch.sample_indices == [0, 1]
+    scheduler.update(batch, [7, 8], set())
+    assert scheduler.schedule(False).requests == (first, second)
+    batch = scheduler.schedule()
+    assert batch.requests == (third, fourth)
+    assert batch.counts == (2, 0)
+    scheduler.update(batch, [9, 10], set())
+    assert [r.num_computed_tokens for r in scheduler.running.values()] == [3] * 4
+
+
+def test_cancelled_choices_release_pending_snapshot():
+    scheduler = Scheduler(1)
+    group = SharedPrefill(3)
+    for i in range(3):
+        item = request(str(i), [1])
+        item.shared_prefill = group
+        scheduler.add_request(item)
+    scheduler.admit()
+    group.snapshot = object()
+    scheduler.update(scheduler.schedule(), [0], {0})
+    scheduler.finish("1")
+    assert group.remaining == 1 and group.snapshot is not None
+    scheduler.finish("2")
+    assert group.remaining == 0 and group.snapshot is None
+    assert not scheduler.requests and list(scheduler.free) == [0]
 
 
 @pytest.mark.parametrize(

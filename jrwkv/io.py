@@ -56,6 +56,7 @@ class RwkvTokenizer:
         ).read_text(encoding="utf-8")
         self._template = self._output_template = self._env = None
         self.vocab_size = self._native.vocab_size()
+        self._token_bytes = {}
 
     @staticmethod
     def _read_json(path):
@@ -87,6 +88,14 @@ class RwkvTokenizer:
         return self._native.encode_bytes(data)
 
     def decode_bytes(self, tokens):
+        # Single-token decoding is on the critical path for every active row.
+        # Cache bytes, since UTF-8 code points may span multiple tokens.
+        if isinstance(tokens, list) and len(tokens) == 1 and type(tokens[0]) is int:
+            token = tokens[0]
+            piece = self._token_bytes.get(token)
+            if piece is None:
+                piece = self._token_bytes[token] = self._native.decode_bytes(tokens)
+            return piece
         return self._native.decode_bytes(tokens)
 
     def decode(self, tokens):
@@ -375,6 +384,7 @@ class Parser:
 class StopMatcher:
     def __init__(self, patterns):
         self.edges, self.fail, self.depth, self.match = stop_automaton(patterns)
+        self.starts = frozenset(self.edges[0])
         self.node = 0
 
     def advance(self, char, position):
@@ -411,6 +421,15 @@ class IncrementalDetokenizer:
             return "", reason
         self.tokens += 1
         piece = "" if skip else self.stream.decode(self.tokenizer.decode_bytes([token]))
+        if (
+            not reason
+            and not self.pending
+            and (not self.matcher or self.matcher.starts.isdisjoint(piece))
+        ):
+            # No previous partial stop and no character can start a new one.
+            self.position += len(piece)
+            self.start = self.position
+            return piece, None
         match = self._consume(piece)
         if reason and match is None:
             match = self._consume(self.stream.decode(b"", final=True))

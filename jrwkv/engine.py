@@ -6,11 +6,12 @@ import logging
 import queue
 import threading
 import uuid
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from os import PathLike
 
 from jrwkv.io import IncrementalDetokenizer, RequestOutput, RwkvTokenizer
-from jrwkv.request import Request
+from jrwkv.request import Request, SharedPrefill
 from jrwkv.scheduler import Scheduler
 
 logger = logging.getLogger(__name__)
@@ -20,6 +21,9 @@ logger = logging.getLogger(__name__)
 class OutputProcessor:
     queue: asyncio.Queue
     decoder: IncrementalDetokenizer
+    parts: list[str] | None = None
+    ready: asyncio.Queue | None = None
+    index: int = 0
     closed: bool = False
 
 
@@ -104,11 +108,17 @@ class AsyncLLM:
             value = RuntimeError("Client is consuming output too slowly")
             self.commands.put(("cancel", request))
         state.queue.put_nowait(value)
+        if state.ready is not None:
+            state.ready.put_nowait(state.index)
         if isinstance(value, BaseException) or value.finish_reason:
             state.closed = True
             if not isinstance(value, BaseException):
                 self.completed += 1
                 self.generated_tokens += value.completion_tokens
+
+    def _deliver_batch(self, outputs):
+        for request, value in outputs:
+            self._deliver(request, value)
 
     def _fail(self, error):
         self.error = error
@@ -157,109 +167,161 @@ class AsyncLLM:
                             raise
                         self.loop.call_soon_threadsafe(future.set_result, None)
                     else:
-                        try:
-                            self.scheduler.add_request(value)
-                        except (ValueError, OverflowError) as error:
-                            self.loop.call_soon_threadsafe(self._deliver, value, error)
+                        for request in value:
+                            try:
+                                self.scheduler.add_request(request)
+                            except (ValueError, OverflowError) as error:
+                                self.loop.call_soon_threadsafe(
+                                    self._deliver, request, error
+                                )
                 runner.add_requests(self.scheduler.admit())
                 for prefill in (True, False):
                     part = self.scheduler.schedule(prefill)
                     if not part.requests:
                         continue
                     sampled = runner.execute_model(part)
+                    outputs = []
                     for result in self.scheduler.update(
                         part, sampled, self.tokenizer.eos_token_ids
                     ):
-                        self._process_output(result)
+                        self._process_output(result, outputs)
+                    if outputs:
+                        self.loop.call_soon_threadsafe(self._deliver_batch, outputs)
         except Exception as error:
             self.error = error
             logger.exception("Model worker failed")
             self.loop.call_soon_threadsafe(self._fail, error)
         finally:
+            for request_id in list(self.scheduler.requests):
+                self.scheduler.finish(request_id)
             if runner is not None and hasattr(runner, "close"):
                 runner.close()
 
-    def _process_output(self, item):
+    def _process_output(self, item, outputs):
         request, token, reason, skip = item
-        decoder = request.output.decoder
-        if decoder.finished or request.output.closed:
+        state = request.output
+        decoder = state.decoder
+        if decoder.finished or state.closed:
             self.scheduler.finish(request.request_id)
             return
         try:
-            text, reason = decoder.update(token, reason, skip)
-            if reason:
-                self.scheduler.finish(request.request_id)
+            if state.parts is not None and decoder.matcher is None:
+                # Token stops are already resolved. Decode once at completion.
+                if not reason:
+                    return
+                ids = request.output_token_ids
+                text = self.tokenizer.decode_bytes(ids[:-1] if skip else ids).decode(
+                    "utf-8", errors="replace"
+                )
+            else:
+                text, reason = decoder.update(token, reason, skip)
+                if reason:
+                    self.scheduler.finish(request.request_id)
+                if state.parts is not None:
+                    if text:
+                        state.parts.append(text)
+                    if not reason:
+                        return
+                    text = "".join(state.parts)
+                    state.parts.clear()
             value = RequestOutput(
                 request.request_id,
                 text,
                 token,
                 request.prompt_tokens,
-                decoder.tokens,
+                len(request.output_token_ids),
                 reason,
             )
         except Exception as error:
             self.scheduler.finish(request.request_id)
             decoder.finished = True
             value = error
-        self.loop.call_soon_threadsafe(self._deliver, request, value)
+        outputs.append((request, value))
 
     async def generate(self, prompt, sampling_params=None, request_id=None):
+        choices = [(request_id or uuid.uuid4().hex, sampling_params)]
+        async with self.stream_choices(prompt, choices) as streams:
+            async for result in streams[0]:
+                yield result
+
+    @asynccontextmanager
+    async def stream_choices(self, prompt, choices, *, final_only=False, ready=None):
+        """Submit all choices together so the worker sees the full group at once."""
         if not self.started or self.closed or not self.ready.done() or self.error:
             raise RuntimeError("Engine is not ready") from self.error
         if self.updating:
             raise RuntimeError("Model weights are being updated")
-        params = self.tokenizer.sampling_params(sampling_params or {})
+        if not choices:
+            raise ValueError("At least one choice is required")
         tokens = (
             await asyncio.to_thread(self.tokenizer.encode, prompt)
             if isinstance(prompt, str)
             else list(prompt)
         )
-        if not tokens or len(tokens) + params.max_tokens > self.max_model_len:
-            raise ValueError(
-                "Prompt is empty or prompt + max_tokens exceeds max_model_len"
-            )
         if any(
             type(token) is not int or not 0 <= token < self.tokenizer.vocab_size
             for token in tokens
         ):
             raise ValueError("Prompt contains an invalid token ID")
-        if any(token >= self.tokenizer.vocab_size for token in params.stop_token_ids):
-            raise ValueError("stop_token_ids contains an invalid token ID")
-        if len(self.requests) >= self.scheduler.max_queue_size:
+        if len(self.requests) + len(choices) > self.scheduler.max_queue_size:
             raise OverflowError("Request queue is full")
-        request_id = request_id or uuid.uuid4().hex
-        if request_id in self.requests:
-            raise ValueError("Duplicate request ID")
-        output = OutputProcessor(
-            asyncio.Queue(maxsize=256),
-            IncrementalDetokenizer(self.tokenizer, params.stop),
-        )
-        request = Request(
-            request_id,
-            tokens,
-            params,
-            output,
-            max_prompt_tokens=self.max_model_len - params.max_tokens,
-        )
+        group = SharedPrefill(len(choices)) if len(choices) > 1 else None
+        requests = {}
+        for index, (request_id, sampling_params) in enumerate(choices):
+            if request_id in self.requests or request_id in requests:
+                raise ValueError("Duplicate request ID")
+            params = self.tokenizer.sampling_params(sampling_params or {})
+            if not tokens or len(tokens) + params.max_tokens > self.max_model_len:
+                raise ValueError(
+                    "Prompt is empty or prompt + max_tokens exceeds max_model_len"
+                )
+            if any(t >= self.tokenizer.vocab_size for t in params.stop_token_ids):
+                raise ValueError("stop_token_ids contains an invalid token ID")
+            requests[request_id] = Request(
+                request_id,
+                tokens,
+                params,
+                OutputProcessor(
+                    asyncio.Queue(maxsize=256),
+                    IncrementalDetokenizer(self.tokenizer, params.stop),
+                    parts=[] if final_only else None,
+                    ready=ready,
+                    index=index,
+                ),
+                max_prompt_tokens=self.max_model_len - params.max_tokens,
+                shared_prefill=group,
+            )
         if self.updating or self.closed or self.error:
             raise RuntimeError("Engine is not accepting requests")
-        self.requests[request_id] = request
+        self.requests.update(requests)
         self.idle.clear()
-        self.commands.put(("add", request))
+        self.commands.put(("add", tuple(requests.values())))
+        try:
+            yield [self._outputs(request) for request in requests.values()]
+        finally:
+            for request in requests.values():
+                self._cancel(request)
+
+    async def _outputs(self, request):
         try:
             while True:
-                result = await output.queue.get()
+                result = await request.output.queue.get()
                 if isinstance(result, BaseException):
                     raise result
                 yield result
                 if result.finish_reason:
                     break
         finally:
-            output.closed = True
-            self.requests.pop(request_id, None)
+            self._cancel(request)
+
+    def _cancel(self, request):
+        if self.requests.get(request.request_id) is request:
+            if not request.output.closed:
+                request.output.closed = True
+                self.commands.put(("cancel", request))
+            del self.requests[request.request_id]
             if not self.requests:
                 self.idle.set()
-            self.commands.put(("cancel", request))
 
     async def reload_weights(self, path):
         """Drain requests and replace weights in place, preserving captured graphs.

@@ -221,6 +221,70 @@ def test_native_graph_slots_prefix_reload_and_seed(checkpoint, tmp_path):
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("device", ["cuda:0", "cuda:0,cuda:1"])
+@torch.inference_mode()
+def test_gpu_shared_prefill_matches_separate_seeded_choices(
+    checkpoint, device, monkeypatch
+):
+    if torch.cuda.device_count() < len(device.split(",")):
+        pytest.skip(f"Requires {device}")
+    from jrwkv import SamplingParams
+    from jrwkv.request import Request, SharedPrefill
+    from jrwkv.runner import GPUModelRunner
+    from jrwkv.scheduler import Scheduler
+
+    if "," in device:
+        # Exercise fallback even on machines with healthy peer-to-peer transfers.
+        monkeypatch.setattr(
+            "rwkv_native.pipeline._check_device_copy", lambda src, dst: src.index == 0
+        )
+    runner = GPUModelRunner(
+        checkpoint, max_num_seqs=3, graph_sizes=[3], prefix_cache_slots=0, device=device
+    )
+    prompt = [1, 2, 3, 4, 5]
+
+    def run(group):
+        scheduler = Scheduler(3, max_num_batched_tokens=6, prefill_chunk_size=2)
+        choices = [
+            Request(
+                str(i),
+                prompt,
+                SamplingParams(
+                    seed=17 + i, max_tokens=4, ignore_eos=True, presence_penalty=0.5
+                ),
+                shared_prefill=group,
+            )
+            for i in range(5)
+        ]
+        for request in choices:
+            scheduler.add_request(request)
+        forwarded = []
+
+        def record_prompt(_, args):
+            if prefill:
+                forwarded.extend(args[0].flatten().tolist())
+
+        with runner.model.register_forward_pre_hook(record_prompt):
+            while scheduler.requests:
+                runner.add_requests(scheduler.admit())
+                for prefill in (True, False):
+                    batch = scheduler.schedule(prefill)
+                    scheduler.update(batch, runner.execute_model(batch), set())
+        return [request.output_token_ids for request in choices], forwarded
+
+    try:
+        if "," in device:
+            assert runner.model.native.transfers.via_host
+        expected, separate = run(None)
+        assert len(separate) == len(prompt) * 5
+        actual, forwarded = run(SharedPrefill(5))
+        assert actual == expected
+        assert forwarded == prompt
+    finally:
+        runner.close()
+
+
+@pytest.mark.gpu
 @torch.inference_mode()
 def test_real_checkpoint_native_logits_and_graph():
     path = os.environ.get("JRWKV_TEST_MODEL")

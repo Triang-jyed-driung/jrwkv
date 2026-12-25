@@ -35,6 +35,7 @@ class CUDAGraphWrapper:
         self.host_slots = torch.empty(capacity, dtype=torch.int64, pin_memory=True)
         self.host_rng_slots = torch.empty_like(self.host_slots, pin_memory=True)
         self.host_output = torch.empty(capacity, dtype=torch.int32, pin_memory=True)
+        self.live_slots = None
         self.event = torch.cuda.Event()
         stream = torch.cuda.Stream(device=runner.device)
         stream.wait_stream(torch.cuda.current_stream())
@@ -54,21 +55,27 @@ class CUDAGraphWrapper:
 
     def replay(self, requests):
         size = len(requests)
-        self.host_ids.zero_()
-        # Every padded row gets a distinct scratch slot, never a live/cache slot.
-        self.host_slots.copy_(
-            torch.arange(self.scratch_start, self.scratch_start + self.capacity)
-        )
+        live = [r.slot for r in requests]
+        # A graph owns its input buffers across replays. Only upload a new
+        # slot mapping when the membership or order of this bucket changes.
+        if live != self.live_slots:
+            self.host_ids[size:].zero_()
+            padding = self.capacity - size
+            scratch = range(self.scratch_start, self.scratch_start + padding)
+            self.host_slots.copy_(torch.tensor([*live, *scratch]))
+            if padding:
+                used = set(live)
+                unused = [i for i in range(self.max_num_seqs) if i not in used]
+                self.host_rng_slots.copy_(torch.tensor(live + unused[:padding]))
+            else:
+                self.host_rng_slots.copy_(self.host_slots)
+            self.slots.copy_(self.host_slots, non_blocking=True)
+            self.rng_slots.copy_(self.host_rng_slots, non_blocking=True)
+            self.live_slots = live
         self.host_ids[:size, 0] = torch.tensor(
             [r.output_token_ids[-1] for r in requests]
         )
-        self.host_slots[:size] = torch.tensor([r.slot for r in requests])
-        live = [r.slot for r in requests]
-        unused = [slot for slot in range(self.max_num_seqs) if slot not in live]
-        self.host_rng_slots.copy_(torch.tensor((live + unused)[: self.capacity]))
         self.input_ids.copy_(self.host_ids, non_blocking=True)
-        self.slots.copy_(self.host_slots, non_blocking=True)
-        self.rng_slots.copy_(self.host_rng_slots, non_blocking=True)
         self.graph.replay()
         self.host_output.copy_(self.output, non_blocking=True)
         self.event.record()
@@ -196,17 +203,28 @@ class GPUModelRunner:
     def add_requests(self, requests):
         if not requests:
             return
-        self.state.reset_state_slots([request.slot for request in requests])
+        slots = [request.slot for request in requests]
+        self.state.reset_state_slots(slots)
+        parameters = torch.tensor(
+            [
+                [getattr(r.sampling_params, name) for name in SAMPLING_FIELDS]
+                for r in requests
+            ],
+            dtype=self.parameters.dtype,
+            device=self.device,
+        )
+        self.parameters.index_copy_(
+            0, torch.tensor(slots, device=self.device), parameters
+        )
+        if not self.prefix_cache.capacity:
+            return
         for request in requests:
-            slot, params = request.slot, request.sampling_params
-            self.sampling_states[slot].copy_(
-                rapid_sampling.create_rng(
-                    params.seed if params.seed is not None else secrets.randbits(63), 1
-                )
-            )
-            self.parameters[slot] = torch.tensor(
-                [getattr(params, name) for name in SAMPLING_FIELDS], device=self.device
-            )
+            slot = request.slot
+            group = request.shared_prefill
+            if group is not None:
+                if group.cache_checked:
+                    continue
+                group.cache_checked = True
             match = self.prefix_cache.match(request.prompt_token_ids)
             if match is not None:
                 prefix, source = match
@@ -266,14 +284,36 @@ class GPUModelRunner:
             self.forward_chunks(tokens, slots)
         if self.prefix_cache.capacity:
             for request, count in zip(requests, batch.counts):
-                if request.is_prefill:
+                if count and request.is_prefill:
                     end = request.num_computed_tokens + count
                     self.prefix_cache.store(
                         request.prompt_token_ids[:end], request.slot, self.state
                     )
+        for choices in batch.prefill_groups:
+            source = choices[0]
+            group = source.shared_prefill
+            if group.snapshot is not None:
+                self.state.restore_slot(source.slot, group.snapshot)
+            elif group.remaining > len(choices):
+                # Queued choices can outlive every currently occupied slot.
+                group.snapshot = self.state.pack_slot(source.slot)
+            if len(choices) > 1:
+                self.state.copy_state_slots(
+                    [source.slot], [choice.slot for choice in choices[1:]]
+                )
         indices = batch.sample_indices
         if not indices:
             return []
+        # Padded decode graphs can consume unused RNG rows during chunked prefill.
+        for i in indices:
+            request = requests[i]
+            if not request.output_token_ids:
+                seed = request.sampling_params.seed
+                self.sampling_states[request.slot].copy_(
+                    rapid_sampling.create_rng(
+                        seed if seed is not None else secrets.randbits(63), 1
+                    )
+                )
         slots = torch.tensor([requests[i].slot for i in indices], device=self.device)
         sampled = self.sample(
             slots,
